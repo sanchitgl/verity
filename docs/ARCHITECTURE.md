@@ -16,7 +16,6 @@ document (pages of text)          v
   -> extraction       (toggle, chat model, generated Pydantic schema)
   -> evidence verification (toggle, deterministic, no model)
   -> validation       (toggle, chat model or decision endpoint)
-  -> conflict resolution   (toggle, deterministic, across documents)
   -> WorkflowResult   (finalize or human_review, with audit)
 ```
 
@@ -69,14 +68,6 @@ extraction, and validation each carry a confidence threshold.
 Below it, the workflow abstains to human review with the reason
 recorded. Unknown document class does the same by default.
 
-**Conflict resolution.** Accepted extractions from a batch resolve
-together. Highest declared document type authority wins, agreement
-counts as corroboration, lower-ranked differing values are
-recorded as superseded, and equal-authority disagreement
-escalates with both contenders attached. Arrival order never
-decides. The resolver sits behind a small protocol so a richer
-revision ledger can plug in later without changing the workflow.
-
 **Audit and cost.** Every model call, deterministic check, and
 skipped stage is an audit entry with provider, model, prompt
 version, input hash, latency, attempt, and decision. The result
@@ -109,12 +100,6 @@ caching can reuse the prefix across a batch.
   treated as text.
 - **A vector store or retrieval layer.** Documents are read whole
   per stage. Long-document retrieval is a plugin concern.
-- **Keyword authority.** Authority ranks are declared per
-  document type. Keyword cues overfit the documents they were
-  written for and cannot see negation; they are not the product.
-- **A reasoning resolver.** The mode names are reserved in
-  `ResolverOptions` and fail loudly until the resolver exists and
-  is measured.
 - **Per-item list evidence.** List fields ship with one evidence
   quote wrapping the whole list. Per-item evidence, such as one
   quote per dependent, is next.

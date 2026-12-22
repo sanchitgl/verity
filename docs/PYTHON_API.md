@@ -28,10 +28,9 @@ workflow.set_model("validation", Model("claude-sonnet-4-5"))
 workflow.add_document_class(
     "marriage_certificate",
     description="A government record of a marriage. It names both "
-                "spouses and the date of marriage.",
-    authority=2)
+                "spouses and the date of marriage.")
 workflow.add_document_class(
-    "other", description="Anything else.", authority=0)
+    "other", description="Anything else.")
 
 # Step 3: extraction. Add fields to each document class.
 workflow.add_fields("marriage_certificate", MarriageCertificate)
@@ -67,8 +66,8 @@ decide whether the quote supports the value.
 
 `set_model(stage, model)` sets one stage at a time. Stages that
 take a model are `orientation`, `classification`, `extraction`,
-and `validation`. Evidence verification and conflict resolution
-are deterministic and take no model. `set_models(...)` sets
+and `validation`. Evidence verification is deterministic and
+takes no model. `set_models(...)` sets
 several at once, and `set_default_model(model)` sets the model
 every stage inherits unless it has its own. Pass `None` to clear
 a stage model. A shorthand string works anywhere `Model(...)`
@@ -132,17 +131,14 @@ malformed output scriptable for repair tests.
 
 ## Step 2: document classes for classification
 
-`add_document_class(name, description=..., authority=...)` adds
-one class at a time.
+`add_document_class(name, description=...)` adds one class at
+a time.
 
 - `name` is the label in results and audit entries. Lowercase
   snake_case.
 - `description` is written for the classifier prompt: what this
   document is, what it contains, and how it differs from the
   other classes.
-- `authority` ranks the class in cross-document conflict
-  resolution. A passport can outrank a worksheet; equal-rank
-  disagreement escalates to a human in any arrival order.
 
 Adding the same class twice is an error. A class with no fields
 added in step 3 extracts nothing, which fits an `other`
@@ -277,9 +273,6 @@ workflow.set_thresholds(classification=0.7, extraction=0.6)
 must appear on the cited page. Set it to False only when page
 text is unavailable to check against.
 
-`set_resolver_options(...)` sets conflict resolution options,
-and `set_resolver(obj)` installs a custom resolver object.
-
 `set_fixed_class("tax_form")` with
 `set_stages(classification=False)` skips classification when
 every document is already known to be one class.
@@ -301,7 +294,7 @@ Workflow setup is incomplete:
   stage with workflow.set_stages(extraction=False).
 - Step 2 incomplete: no document classes added. Call
   workflow.add_document_class('marriage_certificate',
-  description='...', authority=2) for each class the classifier
+  description='...') for each class the classifier
   should assign.
 ```
 
@@ -316,7 +309,7 @@ The earlier one-shot form still works and validates immediately:
 workflow = Workflow(
     name="dependent_verification",
     classes=[DocumentType("marriage_certificate", "...",
-                          MarriageCertificate, authority=2)],
+                          MarriageCertificate)],
     classification=Model("ollama/llama3.2:1b"),
     extraction=Model("gpt-4o"),
     validation=Model("claude-sonnet-4-5"),

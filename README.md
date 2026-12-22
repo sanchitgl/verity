@@ -34,10 +34,9 @@ workflow.set_model("validation", Model("claude-sonnet-4-5"))
 workflow.add_document_class(
     "marriage_certificate",
     description="A government record of a marriage. It names both "
-                "spouses and the date of marriage.",
-    authority=2)
+                "spouses and the date of marriage.")
 workflow.add_document_class(
-    "other", description="Anything else.", authority=0)
+    "other", description="Anything else.")
 
 # Step 3: extraction. Add fields to each document class.
 workflow.add_fields("marriage_certificate", MarriageCertificate)
@@ -82,11 +81,7 @@ most deterministic first:
 4. **Independent validation.** A separate model, or a decision
    service, checks whether the evidence actually supports each
    value, with its own confidence threshold.
-5. **Conflicts escalate, never silently overwrite.** The same
-   field stated differently by two documents resolves by
-   declared document type authority or goes to a human. Arrival order
-   never decides.
-6. **Abstention is a feature.** Low confidence at any stage,
+5. **Abstention is a feature.** Low confidence at any stage,
    unknown class, missing evidence, validator rejection: all
    route to human review with reasons. The pipeline reports; it
    does not guess, and it never fails open.
@@ -100,7 +95,6 @@ most deterministic first:
 | `extraction` | Extract per-class fields, each with evidence | chat model |
 | `evidence_verification` | Verbatim quote, required, cross-field checks | none, deterministic |
 | `validation` | Does the evidence support the value | chat model or decision endpoint |
-| `conflict_resolution` | Resolve disagreements across documents | none, deterministic |
 
 A disabled stage makes zero model calls and is recorded in the
 audit as skipped. The result reports per-stage model call counts,
@@ -128,26 +122,24 @@ Python 3.11 or newer. The one core dependency is Pydantic v2.
 
 ```bash
 pip install -e .
-python examples/python_api_example.py fake
-python examples/dependent_verification/run_demo.py
+python examples/dependent_verification.py fake
 ```
 
-The Python API example walks through the five configuration
-steps: models per stage, document classes, fields per class,
-stage toggles and options, then validate and run. Pass `ollama`,
-`openai`, or `anthropic` instead of `fake` to run it against a
-real model.
+One example file, `examples/dependent_verification.py`, holds a
+complete workflow in reading order: extraction fields per
+document class, a model per stage, the document classes, which
+fields belong to which class, stage toggles, then validate and
+run. Copy it and adapt it.
 
-The demo runs fully offline with a scripted fake provider: five
+With `fake` it runs fully offline on scripted answers: five
 synthetic documents (birth certificate, marriage certificate, tax
-form, passport, utility bill) through one batch, then a gold-set
-eval where a certified copy plants a wrong marriage year for the
-validation stage to catch. The workflow is configured step by
-step in `examples/dependent_verification/workflow.py`; switching
-to a real model is a step 1 `set_model` change there, or pass
-`ollama`, `openai`, or `anthropic` to the demo. Gold-set evaluation is a
-library call, `run_evals(workflow, dataset_dir)`, so it runs in
-your test suite or CI with no extra tooling.
+form, passport, utility bill), then a gold-set eval where a
+certified copy plants a wrong marriage year for the validation
+stage to catch. Pass nothing for a local Ollama model, or
+`openai` or `anthropic` with the matching API key set. Gold-set
+evaluation is also a library call,
+`run_evals(workflow, dataset_dir)`, so it runs in your test
+suite or CI with no extra tooling.
 
 ## Input boundary
 
@@ -168,8 +160,6 @@ orientation stage.
 
 ## Status
 
-Version 0.1.0. The deterministic resolver ships; reasoning and
-hybrid resolver modes are reserved names that fail loudly until
-they exist. List fields ship with whole-list evidence; per-item
-evidence and a parser plugin example are next. The name is a
-working name.
+Version 0.1.0. List fields ship with whole-list evidence;
+per-item evidence and a parser plugin example are next. The name
+is a working name.

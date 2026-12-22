@@ -16,14 +16,34 @@ that moves the wrong way is a regression, whatever the demo says.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from .documents import load_document
-from .resolver import normalize
 from .workflow import Workflow
+
+
+def normalize(value: Any) -> Any:
+    """Comparison form: case and spacing aside, numbers as numbers."""
+    if isinstance(value, str):
+        text = re.sub(r"\s+", " ", value).strip().lower()
+        text = text.replace("$", "").replace(",", "")
+        try:
+            number = float(text)
+        except ValueError:
+            return text
+        return int(number) if number.is_integer() else number
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, list):
+        return tuple(normalize(item) for item in value)
+    if isinstance(value, dict):
+        return tuple(sorted((key, normalize(item))
+                            for key, item in value.items()))
+    return value
 
 
 class EvalCaseResult(BaseModel):

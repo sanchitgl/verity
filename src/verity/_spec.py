@@ -44,7 +44,6 @@ class Stage(str, Enum):
     EXTRACTION = "extraction"
     EVIDENCE_VERIFICATION = "evidence_verification"
     VALIDATION = "validation"
-    CONFLICT_RESOLUTION = "conflict_resolution"
 
 
 # Stages that call a model, and therefore need one declared.
@@ -218,14 +217,11 @@ class _DocumentSpec(StrictModel):
 
     ``description`` is written for the classifier prompt: what this
     document is, what it contains, and how it differs from the
-    other classes. ``authority`` ranks this class in conflict
-    resolution; a passport can outrank a worksheet by declaration,
-    without any keyword matching.
+    other classes.
     """
 
     name: Name
     description: str = ""
-    authority: int = Field(default=1, ge=0)
     fields: list[_FieldSpec] = Field(default_factory=list)
     rules: list[CrossFieldRule] = Field(default_factory=list)
 
@@ -262,7 +258,6 @@ class _StageSpec(StrictModel):
     extraction: bool = True
     evidence_verification: bool = True
     validation: bool = True
-    conflict_resolution: bool = True
 
     def enabled(self, stage: Stage) -> bool:
         return bool(getattr(self, stage.value))
@@ -294,30 +289,6 @@ class Thresholds(StrictModel):
     review_unknown_class: bool = True
 
 
-class ResolverOptions(StrictModel):
-    """Cross-document conflict resolution settings.
-
-    ``deterministic`` is the shipped resolver: highest class
-    authority wins, equal-authority disagreement escalates,
-    corroboration is noted. ``reasoning`` and ``hybrid`` are
-    reserved names for a model-assisted resolver; loading one
-    fails until that resolver exists, rather than silently running
-    something else.
-    """
-
-    mode: Literal["deterministic", "reasoning", "hybrid"] = "deterministic"
-    authority_policy: Literal["class", "manual"] = "class"
-
-    @model_validator(mode="after")
-    def _check_mode(self) -> "ResolverOptions":
-        if self.mode != "deterministic":
-            raise ValueError(
-                f"resolver mode {self.mode!r} is reserved for a future "
-                "model-assisted resolver and is not available yet; "
-                "use 'deterministic'")
-        return self
-
-
 class _WorkflowSection(StrictModel):
     name: str = "workflow"
     fixed_class: str = ""
@@ -338,7 +309,6 @@ class _WorkflowSpec(StrictModel):
     classes: list[_DocumentSpec] = Field(min_length=1)
     evidence: EvidenceOptions = Field(default_factory=EvidenceOptions)
     thresholds: Thresholds = Field(default_factory=Thresholds)
-    resolver: ResolverOptions = Field(default_factory=ResolverOptions)
 
     @property
     def name(self) -> str:
@@ -374,8 +344,7 @@ class _WorkflowSpec(StrictModel):
                 "fixed class set with workflow.set_fixed_class(...), "
                 "so the workflow knows which fields to extract")
         for stage, need in ((Stage.EVIDENCE_VERIFICATION, "evidence verification"),
-                            (Stage.VALIDATION, "validation"),
-                            (Stage.CONFLICT_RESOLUTION, "conflict resolution")):
+                            (Stage.VALIDATION, "validation")):
             if stages.enabled(stage) and not stages.extraction:
                 raise ValueError(f"{need} needs extraction enabled")
         for stage in MODEL_STAGES:

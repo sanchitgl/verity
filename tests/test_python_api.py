@@ -22,7 +22,7 @@ from verity import (
     Workflow,
 )
 from verity.api import contract_fields
-from verity.resolver import normalize
+from verity.evaluation import normalize
 
 
 class FilingStatus(str, Enum):
@@ -101,9 +101,8 @@ def api_workflow(**overrides) -> Workflow:
     kwargs = {
         "name": "dependent_verification",
         "classes": [
-            DocumentType("tax_form", "A tax return summary.", TaxForm,
-                         authority=2),
-            DocumentType("other", "Anything else.", authority=0),
+            DocumentType("tax_form", "A tax return summary.", TaxForm),
+            DocumentType("other", "Anything else."),
         ],
         "classification": classification,
         "extraction": extraction,
@@ -224,7 +223,7 @@ class WorkflowApiTests(unittest.TestCase):
                 "marriage_certificate",
                 "A government record of a marriage. It names both "
                 "spouses and the date of marriage.",
-                MarriageCertificate, authority=2)],
+                MarriageCertificate)],
             classification=Model("ollama/llama3.2:1b"),
             extraction=Model("gpt-4o"),
             validation=Model("claude-sonnet-4-5"),
@@ -247,7 +246,9 @@ class WorkflowApiTests(unittest.TestCase):
         self.assertFalse(hasattr(Workflow, "from_toml"))
         import verity
         for name in ("WorkflowConfig", "ModelConfig", "FieldConfig",
-                     "DocumentClass", "StageConfig", "ConfigError"):
+                     "DocumentClass", "StageConfig", "ConfigError",
+                     "ResolverOptions", "ConflictResolver",
+                     "DeterministicResolver", "ResolvedField"):
             self.assertNotIn(name, verity.__all__)
             self.assertFalse(hasattr(verity, name))
 
@@ -266,8 +267,6 @@ class WorkflowApiTests(unittest.TestCase):
         self.assertTrue(dependents.validation.supported)
         self.assertEqual(document.fields["aliases"].value, ["V. Rao"])
         self.assertEqual(document.fields["preparer"].status, "accepted")
-        self.assertEqual(result.resolved_fields["dependents"].value,
-                         [{"name": "Maya Rao", "age": 6}])
         self.assertEqual(result.model_calls["classification"], 1)
         self.assertEqual(result.model_calls["extraction"], 1)
         self.assertEqual(result.model_calls["validation"], 1)
@@ -288,7 +287,7 @@ class WorkflowApiTests(unittest.TestCase):
         workflow = Workflow(
             name="fixed",
             classes=[DocumentType("tax_form", "A tax return summary.",
-                                  TaxForm, authority=2)],
+                                  TaxForm)],
             extraction=extraction,
             validation=validation,
             stages=Stages(classification=False),
@@ -316,7 +315,7 @@ class ListFieldPipelineTests(unittest.TestCase):
         self.assertEqual(
             result.documents[0].fields["dependents"].status, "missing")
 
-    def test_resolver_normalizes_lists_and_objects(self):
+    def test_eval_normalize_handles_lists_and_objects(self):
         self.assertEqual(normalize([{"name": " Maya  Rao ", "age": 6}]),
                          ((("age", 6), ("name", "maya rao")),))
         self.assertEqual(normalize(["A", "b"]), ("a", "b"))
@@ -333,9 +332,9 @@ def builder_workflow() -> Workflow:
     workflow.set_model("validation", validation)
     # Step 2: classification document classes, one at a time.
     workflow.add_document_class(
-        "tax_form", description="A tax return summary.", authority=2)
+        "tax_form", description="A tax return summary.")
     workflow.add_document_class(
-        "other", description="Anything else.", authority=0)
+        "other", description="Anything else.")
     # Step 3: extraction fields per document class.
     workflow.add_fields("tax_form", TaxForm)
     # Step 4: stages and options.
@@ -380,8 +379,7 @@ class BuilderTests(unittest.TestCase):
                                 extraction=extraction)
                     .set_default_model(validation)
                     .add_document_class("tax_form",
-                                        description="A tax form.",
-                                        authority=2)
+                                        description="A tax form.")
                     .add_fields("tax_form", TaxForm)
                     .set_stages(orientation=False))
         self.assertIs(returned, workflow)
@@ -396,8 +394,7 @@ class BuilderTests(unittest.TestCase):
         workflow.set_models(classification=classification,
                             extraction=extraction,
                             validation=validation)
-        workflow.add_document_class("tax_form", description="A tax form.",
-                                    authority=2)
+        workflow.add_document_class("tax_form", description="A tax form.")
         workflow.add_fields(
             "tax_form",
             taxpayer_name=(str, Field(description="The taxpayer full name.")),
@@ -419,8 +416,7 @@ class BuilderTests(unittest.TestCase):
 
     def test_add_field_singular_and_add_rule(self):
         workflow = Workflow("singular")
-        workflow.add_document_class("passport", description="A passport.",
-                                    authority=3)
+        workflow.add_document_class("passport", description="A passport.")
         workflow.add_field("passport", "date_of_birth", date,
                            description="The holder date of birth.")
         workflow.add_field("passport", "expiry_date", date)
@@ -525,8 +521,7 @@ class BuilderTests(unittest.TestCase):
         workflow = Workflow("fixed")
         workflow.set_model("extraction", extraction)
         workflow.set_model("validation", validation)
-        workflow.add_document_class("tax_form", description="A tax form.",
-                                    authority=2)
+        workflow.add_document_class("tax_form", description="A tax form.")
         workflow.add_fields("tax_form", TaxForm)
         workflow.set_stages(classification=False)
         workflow.set_fixed_class("tax_form")

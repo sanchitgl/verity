@@ -1,4 +1,4 @@
-"""The pipeline: orient, classify, extract, verify, validate, resolve.
+"""The pipeline: orient, classify, extract, verify, validate.
 
 Reliability is the design center, and it is enforced in layers,
 cheapest and most deterministic first:
@@ -16,12 +16,10 @@ cheapest and most deterministic first:
    deterministic check.
 4. Model validation then asks whether the evidence supports the
    value, with its own confidence threshold.
-5. Cross-document conflicts resolve by declared authority or
-   escalate. Arrival order never decides.
-6. Anything uncertain abstains to human review with reasons:
+5. Anything uncertain abstains to human review with reasons:
    low confidence at any stage, unknown class, missing required
-   field, non-verbatim evidence, validator rejection, unresolved
-   conflict, or a failed model call. The pipeline reports; it does
+   field, non-verbatim evidence, validator rejection, or a failed
+   model call. The pipeline reports; it does
    not guess, and it never fails open.
 """
 from __future__ import annotations
@@ -49,7 +47,6 @@ from .api import (
 from ._spec import (
     CrossFieldRule,
     EvidenceOptions,
-    ResolverOptions,
     Stage,
     Thresholds,
     WorkflowError,
@@ -68,13 +65,11 @@ from .prompts import (
     validation_messages,
 )
 from .providers import Message, ProviderError, build_provider
-from .resolver import ConflictResolver, DeterministicResolver
 from .results import (
     AuditEntry,
     ClassificationResult,
     DocumentResult,
     EvidenceSpan,
-    FieldCandidate,
     FieldResult,
     OrientationDecision,
     ValidationVerdict,
@@ -151,17 +146,15 @@ def _is_missing(value: Any) -> bool:
 class _ClassSetup:
     """Mutable builder state for one document class."""
 
-    def __init__(self, name: str, description: str, authority: int):
+    def __init__(self, name: str, description: str):
         self.name = name
         self.description = description
-        self.authority = authority
         self.fields: list[Any] = []
         self.rules: list[CrossFieldRule] = []
 
     def snapshot(self) -> DocumentClassSetup:
         return DocumentClassSetup(
             name=self.name, description=self.description,
-            authority=self.authority,
             fields=tuple(field_setup(item) for item in self.fields),
             rules=tuple(self.rules))
 
@@ -180,7 +173,7 @@ _THRESHOLD_ALIASES = {
 _LEGACY_KWARGS = {
     "classes", "classification", "extraction", "validation",
     "orientation", "default_model", "stages", "thresholds",
-    "evidence", "resolver_options", "fixed_class",
+    "evidence", "fixed_class",
 }
 
 
@@ -197,10 +190,9 @@ class Workflow:
         # Step 2: classification. Add document classes one at a time.
         workflow.add_document_class(
             "marriage_certificate",
-            description="A government record of a marriage.",
-            authority=2)
+            description="A government record of a marriage.")
         workflow.add_document_class(
-            "other", description="Anything else.", authority=0)
+            "other", description="Anything else.")
 
         # Step 3: extraction. Add fields to each document class.
         workflow.add_fields("marriage_certificate", MarriageCertificate)
@@ -229,7 +221,6 @@ class Workflow:
 
     def __init__(self, name: str = "workflow", *,
                  providers: Mapping[str, Any] | None = None,
-                 resolver: ConflictResolver | ResolverOptions | dict | None = None,
                  **kwargs: Any):
         if not isinstance(name, str):
             raise TypeError(
@@ -255,19 +246,11 @@ class Workflow:
         self._stages = Stages()
         self._thresholds = Thresholds()
         self._evidence = EvidenceOptions()
-        self._resolver_options = ResolverOptions()
         self._fixed_class = ""
         self._provider_overrides: dict[str, Any] = dict(providers or {})
-        self._custom_resolver: ConflictResolver | None = None
         self.providers: dict[str, Any] = {}
-        self.resolver: ConflictResolver = DeterministicResolver()
         self._built_spec: Any = None
         self._extraction_models: dict[str, type[BaseModel]] = {}
-        if isinstance(resolver, (ResolverOptions, dict)):
-            kwargs.setdefault("resolver_options", resolver)
-        elif resolver is not None:
-            self._custom_resolver = resolver
-            self.resolver = resolver
         if kwargs:
             self._apply_legacy_kwargs(kwargs)
             self.validate()
@@ -309,14 +292,6 @@ class Workflow:
                 self.set_evidence(evidence)
         else:
             kwargs.pop("evidence", None)
-        if kwargs.get("resolver_options") is not None:
-            options = kwargs.pop("resolver_options")
-            if isinstance(options, dict):
-                self.set_resolver_options(**options)
-            else:
-                self.set_resolver_options(options)
-        else:
-            kwargs.pop("resolver_options", None)
         if kwargs.get("fixed_class"):
             self.set_fixed_class(kwargs.pop("fixed_class"))
 
@@ -408,9 +383,9 @@ class Workflow:
         """Set the model for one stage. Step 1, one stage at a time.
 
         Stages that take a model are orientation, classification,
-        extraction, and validation. Evidence verification and
-        conflict resolution are deterministic and take no model.
-        Pass ``None`` to clear a stage model.
+        extraction, and validation. Evidence verification is
+        deterministic and takes no model. Pass ``None`` to clear a
+        stage model.
         """
         stage_name = stage.value if isinstance(stage, Stage) else stage
         if stage_name == "default":
@@ -420,8 +395,8 @@ class Workflow:
                 f"Step 1: unknown stage {stage_name!r} for set_model. "
                 "Stages that take a model are "
                 f"{', '.join(_MODEL_STAGE_NAMES)}. Evidence "
-                "verification and conflict resolution are "
-                "deterministic and take no model. Example: "
+                "verification is deterministic and takes no model. "
+                "Example: "
                 "workflow.set_model('extraction', Model('gpt-4o'))")
         if model is None:
             self._models.pop(stage_name, None)
@@ -468,39 +443,32 @@ class Workflow:
     def add_document_class(
             self, name: str | DocumentType, description: str = "",
             contract: type[Contract] | None = None, *,
-            authority: int = 1,
             rules: list[CrossFieldRule] | None = None) -> "Workflow":
         """Add one document class for classification. Step 2.
 
         ``description`` is written for the classifier: what this
         document is and how it differs from the other classes.
-        ``authority`` ranks the class in conflict resolution.
         Fields are added separately in step 3 with ``add_fields``;
         passing ``contract`` here is a shortcut that does both.
         """
         if isinstance(name, DocumentType):
             item = name
             name, description, contract = item.name, item.description, item.contract
-            authority, rules = item.authority, list(item.rules)
+            rules = list(item.rules)
         if not isinstance(name, str) or not re.match(
                 r"^[a-z][a-z0-9_]*$", name):
             raise WorkflowError(
                 f"Step 2: document class name must be lowercase "
                 f"snake_case, got {name!r}. Example: "
                 "workflow.add_document_class('marriage_certificate', "
-                "description='...', authority=2)")
+                "description='...')")
         if name in self._classes:
             raise WorkflowError(
                 f"Step 2: document class {name!r} was already added. "
                 "Add each class once, then add its fields with "
                 f"workflow.add_fields({name!r}, YourContract). "
                 f"Classes so far: {', '.join(self._classes)}")
-        if isinstance(authority, bool) or not isinstance(authority, int) \
-                or authority < 0:
-            raise WorkflowError(
-                f"Step 2: authority for {name!r} must be a whole "
-                f"number of 0 or more, got {authority!r}")
-        setup = _ClassSetup(name, description, authority)
+        setup = _ClassSetup(name, description)
         self._classes[name] = setup
         self._changed()
         if contract is not None:
@@ -725,45 +693,6 @@ class Workflow:
         self._changed()
         return self
 
-    def set_resolver_options(
-            self, options: ResolverOptions | dict[str, Any] | None = None,
-            **values: Any) -> "Workflow":
-        """Conflict resolution options. Step 4."""
-        updates: dict[str, Any] = {}
-        if options is not None:
-            if isinstance(options, ResolverOptions):
-                updates.update(options.model_dump())
-            elif isinstance(options, dict):
-                updates.update(options)
-            else:
-                raise WorkflowError(
-                    "Step 4: set_resolver_options takes values such as "
-                    "set_resolver_options(mode='deterministic'), a "
-                    "ResolverOptions object, or a dict")
-        updates.update(values)
-        unknown = sorted(set(updates) - set(ResolverOptions.model_fields))
-        if unknown:
-            raise WorkflowError(
-                f"Step 4: unknown resolver option(s) "
-                f"{', '.join(unknown)}. Valid options are "
-                f"{', '.join(sorted(ResolverOptions.model_fields))}")
-        merged = self._resolver_options.model_dump()
-        merged.update(updates)
-        try:
-            self._resolver_options = ResolverOptions(**merged)
-        except Exception as exc:
-            raise WorkflowError(
-                f"Step 4: invalid resolver options: {exc}") from exc
-        self._changed()
-        return self
-
-    def set_resolver(self, resolver: ConflictResolver) -> "Workflow":
-        """Custom conflict resolver object. Step 4 advanced option."""
-        self._custom_resolver = resolver
-        self.resolver = resolver
-        self._changed()
-        return self
-
     def set_fixed_class(self, class_name: str) -> "Workflow":
         """Skip classification by fixing the document class. Step 4.
 
@@ -813,7 +742,7 @@ class Workflow:
             problems.append(
                 "Step 2 incomplete: no document classes added. Call "
                 "workflow.add_document_class('marriage_certificate', "
-                "description='...', authority=2) for each class the "
+                "description='...') for each class the "
                 "classifier should assign.")
         if self._fixed_class and self._fixed_class not in self._classes:
             problems.append(
@@ -829,8 +758,8 @@ class Workflow:
                     "workflow.add_fields('<class>', YourContract) or "
                     "add inline fields, or disable extraction with "
                     "workflow.set_stages(extraction=False, "
-                    "validation=False, evidence_verification=False, "
-                    "conflict_resolution=False).")
+                    "validation=False, "
+                    "evidence_verification=False).")
             elif self._fixed_class in self._classes and \
                     not self._classes[self._fixed_class].fields:
                 problems.append(
@@ -859,8 +788,7 @@ class Workflow:
                 "set_stages(classification=False).")
         for stage_name, label in (
                 ("evidence_verification", "evidence verification"),
-                ("validation", "validation"),
-                ("conflict_resolution", "conflict resolution")):
+                ("validation", "validation")):
             if getattr(stages, stage_name) and not stages.extraction:
                 problems.append(
                     f"Step 4: {label} needs extraction enabled. Call "
@@ -884,12 +812,11 @@ class Workflow:
                 models=models,
                 classes=[_DocumentSpec(
                     name=item.name, description=item.description,
-                    authority=item.authority, fields=list(item.fields),
+                    fields=list(item.fields),
                     rules=list(item.rules))
                     for item in self._classes.values()],
                 evidence=self._evidence,
                 thresholds=self._thresholds,
-                resolver=self._resolver_options,
             )
         except ValidationError as exc:
             raise WorkflowError(
@@ -907,7 +834,6 @@ class Workflow:
             else:
                 self.providers[stage.value] = build_provider(
                     spec.model_for(stage))
-        self.resolver = self._custom_resolver or DeterministicResolver()
         self._extraction_models = {}
         return self
 
@@ -1317,63 +1243,24 @@ class Workflow:
     def run(self, documents: list[DocumentInput]) -> WorkflowResult:
         """Run one or more documents through the workflow.
 
-        Accepted extractions from every document enter conflict
-        resolution together, so the same field stated differently by
-        two documents resolves by declared authority or escalates.
-        The result reports per-stage model call counts, so the cost
-        of every enabled stage is visible and every disabled stage
-        shows zero.
+        Each document is classified, extracted, evidence verified,
+        and validated on its own. The result reports per-stage
+        model call counts, so the cost of every enabled stage is
+        visible and every disabled stage shows zero.
         """
         self.validate()
         audit: list[AuditEntry] = []
         calls: dict[str, int] = {stage.value: 0 for stage in Stage}
         results = [self._process_document(document, audit, calls)
                    for document in documents]
-
-        resolved: dict[str, Any] = {}
-        conflicts: list[str] = []
-        batch_id = ",".join(doc.doc_id for doc in documents)
-        if self._spec.stages.conflict_resolution:
-            candidates: list[FieldCandidate] = []
-            for result in results:
-                document_spec = self._spec.document_spec(result.document_class)
-                if document_spec is None:
-                    continue
-                authority = (document_spec.authority
-                             if self._spec.resolver.authority_policy == "class"
-                             else 1)
-                for item in result.fields.values():
-                    if item.status != "accepted" or item.value is None:
-                        continue
-                    candidates.append(FieldCandidate(
-                        field=item.name, value=item.value, doc_id=result.doc_id,
-                        document_class=document_spec.name, authority=authority,
-                        quote=item.evidence.quote, page=item.evidence.page,
-                        confidence=item.confidence))
-            resolved, conflicts = self.resolver.resolve(candidates)
-            self._audit(audit, Stage.CONFLICT_RESOLUTION, batch_id,
-                        "conflict" if conflicts else "resolved",
-                        provider="deterministic",
-                        model=self._spec.resolver.mode,
-                        input_hash=_hash_text(batch_id),
-                        output_summary=f"{len(resolved)} fields, "
-                                       f"{len(conflicts)} conflicts")
-        else:
-            self._skip(audit, Stage.CONFLICT_RESOLUTION, batch_id)
-
         reasons: list[str] = []
         for result in results:
             reasons.extend(f"{result.doc_id}: {reason}" for reason in result.reasons)
-        if conflicts:
-            reasons.append(
-                f"unresolved conflicts need human review: {', '.join(conflicts)}")
         return WorkflowResult(
             workflow=self._spec.name,
             status="finalize" if not reasons else "human_review",
             reasons=reasons,
             documents=results,
-            resolved_fields=resolved,
-            conflicts=conflicts,
             stages_enabled=[stage.value
                             for stage in self._spec.stages.enabled_stages()],
             stages_skipped=[stage.value

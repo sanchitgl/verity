@@ -4,7 +4,7 @@ Configuration is step by step in code: set a model for each
 stage, add document classes for classification, add extraction
 fields to each class, set stage toggles and options, then
 validate and run. In return you get classified, extracted,
-evidence verified, validated, conflict resolved JSON, with human
+evidence verified, validated JSON, with human
 review routing for anything uncertain. Every stage input and
 output is a Pydantic model. See docs/PYTHON_API.md.
 """
@@ -12,7 +12,6 @@ from ._spec import (
     CrossFieldRule,
     EvidenceOptions,
     FakeRule,
-    ResolverOptions,
     Stage,
     Thresholds,
     WorkflowError,
@@ -34,14 +33,12 @@ from .providers import (
     ProviderResponse,
     build_provider,
 )
-from .resolver import ConflictResolver, DeterministicResolver
 from .results import (
     AuditEntry,
     ClassificationResult,
     DocumentResult,
     FieldResult,
     OrientationDecision,
-    ResolvedField,
     WorkflowResult,
 )
 from .workflow import Workflow
@@ -52,13 +49,11 @@ __all__ = [
     "AuditEntry",
     "ChatProvider",
     "ClassificationResult",
-    "ConflictResolver",
     "Contract",
     "CrossFieldRule",
     "DecisionHttpProvider",
     "DecisionProvider",
     "DecisionResult",
-    "DeterministicResolver",
     "DocumentClassSetup",
     "DocumentInput",
     "DocumentResult",
@@ -77,8 +72,6 @@ __all__ = [
     "Parser",
     "ProviderError",
     "ProviderResponse",
-    "ResolvedField",
-    "ResolverOptions",
     "Stage",
     "Stages",
     "TextFileParser",

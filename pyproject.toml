@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "verity"
 version = "0.1.0"
-description = "Reliability-first document intelligence in Python: classify, extract with evidence, verify, validate, resolve conflicts, or route to a human."
+description = "Reliability-first document intelligence in Python: classify, extract with evidence, verify, validate, or route to a human."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }

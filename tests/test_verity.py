@@ -8,8 +8,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]
-                       / "examples" / "dependent_verification"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
 
 from pydantic import ValidationError
 
@@ -30,10 +29,9 @@ from verity.providers import (
     OpenAICompatibleProvider,
     strict_json_schema,
 )
-from verity.resolver import DeterministicResolver, normalize
-from verity.results import FieldCandidate
+from verity.evaluation import normalize
 from verity.schemas import extraction_model
-from workflow import build_workflow
+from dependent_verification import build_workflow
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "dependent_verification"
 
@@ -45,8 +43,8 @@ class Certificate(Contract):
 
 CLASSES = [
     DocumentType("certificate", "A certificate naming a holder.",
-                 Certificate, authority=2),
-    DocumentType("other", "Anything else.", authority=0),
+                 Certificate),
+    DocumentType("other", "Anything else."),
 ]
 
 CLASSIFICATION_RULES = [
@@ -77,7 +75,7 @@ DOC = DocumentInput.from_text("CERTIFICATE\nHolder: Maya Rao\nAmount: 1200",
                               doc_id="cert1")
 
 
-def make_workflow(*, stages=None, thresholds=None, resolver_options=None,
+def make_workflow(*, stages=None, thresholds=None,
                   fixed_class="", classes=None, providers=None,
                   classification="default", extraction="default",
                   validation="default", orientation=None) -> Workflow:
@@ -97,7 +95,6 @@ def make_workflow(*, stages=None, thresholds=None, resolver_options=None,
         orientation=orientation,
         stages=stages,
         thresholds=thresholds,
-        resolver_options=resolver_options,
         fixed_class=fixed_class,
         providers=providers,
     )
@@ -105,7 +102,7 @@ def make_workflow(*, stages=None, thresholds=None, resolver_options=None,
 
 class SetupTests(unittest.TestCase):
     def test_example_workflow_builds(self):
-        workflow = build_workflow()
+        workflow = build_workflow().validate()
         self.assertEqual(workflow._spec.name, "dependent_verification")
         self.assertEqual(len(workflow._spec.classes), 5)
         self.assertFalse(workflow._spec.stages.orientation)
@@ -129,19 +126,13 @@ class SetupTests(unittest.TestCase):
         with self.assertRaises(WorkflowError):
             make_workflow(stages=Stages(
                 extraction=False, validation=True,
-                evidence_verification=False, conflict_resolution=False))
-
-    def test_conflict_resolution_without_extraction_rejected(self):
-        with self.assertRaises(WorkflowError):
-            make_workflow(stages=Stages(
-                extraction=False, validation=False,
-                evidence_verification=False, conflict_resolution=True))
+                evidence_verification=False))
 
     def test_evidence_verification_without_extraction_rejected(self):
         with self.assertRaises(WorkflowError):
             make_workflow(stages=Stages(
                 extraction=False, validation=False,
-                evidence_verification=True, conflict_resolution=False))
+                evidence_verification=True))
 
     def test_enabled_stage_without_model_rejected(self):
         with self.assertRaises(WorkflowError) as ctx:
@@ -163,10 +154,6 @@ class SetupTests(unittest.TestCase):
     def test_duplicate_document_types_rejected(self):
         with self.assertRaises(WorkflowError):
             make_workflow(classes=CLASSES + [CLASSES[0]])
-
-    def test_reserved_resolver_mode_fails_loudly(self):
-        with self.assertRaises(WorkflowError):
-            make_workflow(resolver_options={"mode": "hybrid"})
 
     def test_fixed_class_must_exist(self):
         with self.assertRaises(WorkflowError):
@@ -270,21 +257,13 @@ class ToggleTests(unittest.TestCase):
     def test_extraction_disabled_classifies_only(self):
         workflow = make_workflow(
             stages=Stages(extraction=False, validation=False,
-                          evidence_verification=False,
-                          conflict_resolution=False),
+                          evidence_verification=False),
             extraction=False, validation=False)
         result = workflow.run_one(DOC)
         self.assertEqual(result.status, "finalize")
         self.assertEqual(result.documents[0].fields, {})
         self.assertEqual(result.model_calls["extraction"], 0)
         self.assertEqual(result.model_calls["classification"], 1)
-
-    def test_conflict_resolution_disabled_resolves_nothing(self):
-        result = make_workflow(
-            stages=Stages(conflict_resolution=False)).run_one(DOC)
-        self.assertEqual(result.status, "finalize")
-        self.assertEqual(result.resolved_fields, {})
-        self.assertIn("conflict_resolution", result.stages_skipped)
 
     def _fabricated_quote_workflow(self, stages=None):
         rules = copy.deepcopy(EXTRACTION_RULES)
@@ -357,10 +336,11 @@ class OrientationTests(unittest.TestCase):
 
 
 class WorkflowTests(unittest.TestCase):
-    def test_full_pipeline_finalizes_and_resolves(self):
+    def test_full_pipeline_finalizes(self):
         result = make_workflow().run_one(DOC)
         self.assertEqual(result.status, "finalize")
-        self.assertEqual(result.resolved_fields["holder"].value, "Maya Rao")
+        self.assertEqual(
+            result.documents[0].fields["holder"].value, "Maya Rao")
         self.assertEqual(result.model_calls["classification"], 1)
         self.assertEqual(result.model_calls["extraction"], 1)
         self.assertEqual(result.model_calls["validation"], 1)
@@ -423,33 +403,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(result.status, "finalize")
 
 
-class ResolverTests(unittest.TestCase):
-    def candidate(self, value, doc, authority):
-        return FieldCandidate(field="amount", value=value, doc_id=doc,
-                              document_class="certificate", authority=authority)
-
-    def test_higher_authority_wins_and_superseded_recorded(self):
-        resolved, conflicts = DeterministicResolver().resolve([
-            self.candidate(100, "a", 1), self.candidate(200, "b", 3)])
-        self.assertEqual(conflicts, [])
-        self.assertEqual(resolved["amount"].value, 200)
-        self.assertEqual(len(resolved["amount"].superseded), 1)
-
-    def test_equal_authority_disagreement_escalates_any_order(self):
-        for order in ([100, 200], [200, 100]):
-            resolved, conflicts = DeterministicResolver().resolve([
-                self.candidate(order[0], "a", 2),
-                self.candidate(order[1], "b", 2)])
-            self.assertEqual(conflicts, ["amount"])
-            self.assertIsNone(resolved["amount"].value)
-
-    def test_corroboration_counted(self):
-        resolved, _ = DeterministicResolver().resolve([
-            self.candidate("Maya Rao", "a", 2),
-            self.candidate("maya  rao", "b", 3)])
-        self.assertEqual(resolved["amount"].corroborations, 1)
-        self.assertEqual(resolved["amount"].sources, ["a", "b"])
-
+class NormalizeTests(unittest.TestCase):
     def test_normalize(self):
         self.assertEqual(normalize("$1,200.00"), 1200)
         self.assertEqual(normalize("  Maya   Rao "), "maya rao")
@@ -559,10 +513,10 @@ class ExampleTests(unittest.TestCase):
                      for name in names]
         result = workflow.run(documents)
         self.assertEqual(result.status, "finalize")
-        self.assertEqual(result.conflicts, [])
-        dob = result.resolved_fields["date_of_birth"]
-        self.assertEqual(dob.value, "2019-04-12")
-        self.assertEqual(dob.corroborations, 1)
+        self.assertEqual(
+            [doc.document_class for doc in result.documents],
+            ["birth_certificate", "marriage_certificate", "tax_form",
+             "passport", "other"])
         self.assertEqual(result.model_calls["orientation"], 0)
         report = run_evals(workflow, EXAMPLE / "data")
         self.assertEqual(report.cases, 6)

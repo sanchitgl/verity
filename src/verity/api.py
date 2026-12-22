@@ -31,7 +31,6 @@ from ._spec import (
     EvidenceOptions,
     _FieldSpec,
     _ModelSpec,
-    ResolverOptions,
     _StageSpec,
     Thresholds,
 )
@@ -154,23 +153,20 @@ def _model_shorthand(name: str) -> dict[str, Any]:
 class DocumentType:
     """One document class: name, classifier description, contract.
 
-    ``authority`` ranks this type in cross-document conflict
-    resolution. ``rules`` are deterministic cross-field rules.
-    A type with no contract extracts nothing, which fits an
-    ``other`` catch-all class.
+    ``rules`` are deterministic cross-field rules. A type with no
+    contract extracts nothing, which fits an ``other`` catch-all
+    class.
     """
 
     name: str
     description: str = ""
     contract: type[Contract] | None = None
-    authority: int = 1
     rules: list[CrossFieldRule] = dataclass_field(default_factory=list)
 
     def to_document_spec(self) -> _DocumentSpec:
         fields = contract_fields(self.contract) if self.contract else []
         return _DocumentSpec(name=self.name, description=self.description,
-                             authority=self.authority, fields=fields,
-                             rules=list(self.rules))
+                             fields=fields, rules=list(self.rules))
 
 
 
@@ -305,7 +301,6 @@ class DocumentClassSetup:
 
     name: str
     description: str = ""
-    authority: int = 1
     fields: tuple[FieldSetup, ...] = ()
     rules: tuple[CrossFieldRule, ...] = ()
 
@@ -315,7 +310,7 @@ class DocumentClassSetup:
 
     def __repr__(self) -> str:
         return (f"DocumentClassSetup({self.name!r}, "
-                f"authority={self.authority}, fields={self.field_names!r})")
+                f"fields={self.field_names!r})")
 
 
 def field_setup(spec: _FieldSpec) -> FieldSetup:

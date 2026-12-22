@@ -1,7 +1,7 @@
 """Result models. Every stage output is a Pydantic model.
 
 Nothing crosses a stage boundary as a loose dict. Classification,
-orientation, extraction, validation, resolution, and the final
+orientation, extraction, validation, and the final
 workflow result all have a schema, so a malformed value fails at
 the boundary where it was produced, with the field named, instead
 of surfacing later as a wrong answer. Everything serializes with
@@ -89,37 +89,11 @@ class DocumentResult(_Model):
     reasons: list[str] = Field(default_factory=list)
 
 
-class FieldCandidate(_Model):
-    """One accepted extraction entering conflict resolution."""
-
-    field: str
-    value: Any
-    doc_id: str
-    document_class: str
-    authority: int = Field(ge=0)
-    quote: str = ""
-    page: int | None = None
-    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
-
-
-class ResolvedField(_Model):
-    field: str
-    value: Any = None
-    status: Literal["resolved", "conflict"] = "resolved"
-    authority: int = 0
-    sources: list[str] = Field(default_factory=list)
-    corroborations: int = 0
-    superseded: list[FieldCandidate] = Field(default_factory=list)
-    contenders: list[FieldCandidate] = Field(default_factory=list)
-
-
 class WorkflowResult(_Model):
     workflow: str
     status: Literal["finalize", "human_review"]
     reasons: list[str] = Field(default_factory=list)
     documents: list[DocumentResult] = Field(default_factory=list)
-    resolved_fields: dict[str, ResolvedField] = Field(default_factory=dict)
-    conflicts: list[str] = Field(default_factory=list)
     stages_enabled: list[str] = Field(default_factory=list)
     stages_skipped: list[str] = Field(default_factory=list)
     model_calls: dict[str, int] = Field(default_factory=dict)
