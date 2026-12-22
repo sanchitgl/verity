@@ -151,8 +151,14 @@ Python 3.11 or newer. The one core dependency is Pydantic v2.
 
 ```bash
 pip install -e .
+python examples/python_api_example.py fake
 python examples/dependent_verification/run_demo.py
 ```
+
+The Python API example walks through configuring a workflow in
+code in five steps: contracts, document types, a model per stage,
+stage toggles, then run. Pass `ollama`, `openai`, or `anthropic`
+instead of `fake` to run it against a real model.
 
 The demo runs fully offline with a scripted fake provider: five
 synthetic documents (birth certificate, marriage certificate, tax
