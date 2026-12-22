@@ -34,6 +34,11 @@ def normalize(value: Any) -> Any:
         return int(number) if number.is_integer() else number
     if isinstance(value, float) and value.is_integer():
         return int(value)
+    if isinstance(value, list):
+        return tuple(normalize(item) for item in value)
+    if isinstance(value, dict):
+        return tuple(sorted((key, normalize(item))
+                            for key, item in value.items()))
     return value
 
 

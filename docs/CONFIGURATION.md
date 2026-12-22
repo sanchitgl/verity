@@ -1,5 +1,11 @@
 # Configuration reference
 
+The config file is the deployment layer. The primary interface is
+the [Python API](PYTHON_API.md); both build the same validated
+`WorkflowConfig` and run the identical pipeline. Use a config
+file when operations changes models, thresholds, or toggles
+without a deploy.
+
 One TOML file describes a complete workflow. It is validated by
 Pydantic at load: unknown keys are rejected, thresholds must be
 between 0 and 1, stage dependencies are checked, and every enabled
@@ -8,8 +14,8 @@ example `thresholds.classification_min_confidence: Input should be
 less than or equal to 1`.
 
 The same structures exist as Python models (`WorkflowConfig` and
-friends), so a workflow can be built in code and serialized with
-`model_dump(mode="json")`.
+friends), so a workflow built in code can be serialized with
+`model_dump(mode="json")` as a starting point for a config file.
 
 ## `[workflow]`
 
@@ -81,8 +87,23 @@ Providers:
   through `base_url`. `structured_output` is `json_schema`
   (default), `json_object`, or `prompt_only` for endpoints without
   structured output support. The generated Pydantic schema is sent
-  as the response schema in `json_schema` mode, and output is
-  validated locally regardless of mode.
+  as the response schema in `json_schema` mode, normalized for
+  strict endpoints: every property required, no additional
+  properties, and constraints strict endpoints reject described
+  in words and still checked locally. Output is validated locally
+  regardless of mode.
+
+`temperature` is optional and unset by default. An unset
+temperature is not sent at all, which matters for endpoints that
+reject a temperature below their default. Set it explicitly, for
+example `temperature = 0.0`, only where the endpoint accepts it.
+
+Switching model vendors is a config change, not a code change.
+The dependent verification example ships ready configs for three
+endpoints: `workflow.ollama.toml` for a local model,
+`workflow.openai.toml`, and `workflow.anthropic.toml`. Each stage
+can point at a different endpoint, so classification can run
+locally while extraction runs on a hosted model.
 - `decision_http`: posts JSON to `endpoint_url` and expects
   `{"label": ..., "confidence": ...}` back, with optional
   `supported` and `reason`. Fits orientation, classification, and
@@ -135,8 +156,13 @@ required = true
 - `authority` ranks the class in conflict resolution. Higher
   wins; equal-rank disagreement escalates.
 - Field `type` is `string`, `number`, `integer`, `boolean`,
-  `date`, or `enum`. `enum` requires `values`; `values` on a
-  string field also restricts it to the listed options.
+  `date`, `enum`, or `list`. `enum` requires `values`; `values` on
+  a string field also restricts it to the listed options.
+- A `list` field sets exactly one of `item_type` (a scalar type
+  above) or `item_fields` (nested field tables for repeating
+  objects such as dependents). The evidence quote wraps the whole
+  list and must support every item; per-item evidence is not
+  claimed. An empty list counts as not found.
 - `pattern` is a regular expression the value must match, checked
   in the generated schema.
 - `required = false` makes a field optional. Required fields that

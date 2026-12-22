@@ -8,7 +8,7 @@ boundary is deterministic, validated, and audited.
 ## Pipeline
 
 ```text
-config (TOML) validated by Pydantic into WorkflowConfig
+contracts in code, or config (TOML), validated into WorkflowConfig
                                   |
 document (pages of text)          v
   -> orientation      (toggle, decision or chat model)
@@ -20,7 +20,7 @@ document (pages of text)          v
   -> WorkflowResult   (finalize or human_review, with audit)
 ```
 
-Each stage is individually toggleable in config. A disabled stage
+Each stage is individually toggleable, in code or in config. A disabled stage
 makes zero model calls and is audited as skipped by config, so
 cost control and reliability control are the same switch, pulled
 deliberately. Stage dependencies are validated when the config
@@ -28,7 +28,8 @@ loads, not discovered mid-batch.
 
 ## Where reliability is enforced
 
-**Config boundary.** The TOML file becomes Pydantic models with
+**Construction boundary.** Contracts in code and the TOML file
+both become the same Pydantic models with
 unknown keys forbidden. Thresholds are range-checked, field types
 and patterns are checked, stage combinations that cannot work are
 rejected, and an enabled model stage with no model is an error.

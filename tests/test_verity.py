@@ -20,7 +20,11 @@ from verity import (
     load_document,
     run_evals,
 )
-from verity.providers import DecisionHttpProvider, OpenAICompatibleProvider
+from verity.providers import (
+    DecisionHttpProvider,
+    OpenAICompatibleProvider,
+    strict_json_schema,
+)
 from verity.config import ModelConfig
 from verity.resolver import DeterministicResolver, normalize
 from verity.results import FieldCandidate
@@ -484,6 +488,57 @@ class ProviderTests(unittest.TestCase):
         self.assertIn("certificate", response.text)
         self.assertEqual(seen["body"]["response_format"]["type"], "json_schema")
         self.assertTrue(seen["url"].endswith("/chat/completions"))
+        # No temperature in config means none on the wire. Some
+        # endpoints reject a temperature below their default, so
+        # leaving the key out of the config must leave it out here.
+        self.assertNotIn("temperature", seen["body"])
+
+    def test_explicit_temperature_is_sent(self):
+        seen = {}
+
+        def transport(url, headers, body, timeout):
+            seen["body"] = json.loads(body)
+            return {"choices": [{"message": {"content": "{}"}}]}
+
+        provider = OpenAICompatibleProvider(
+            ModelConfig(provider="openai_compatible", model="gpt-4o",
+                        temperature=0.0),
+            transport=transport)
+        from verity import Message
+        provider.complete([Message(role="user", content="hi")],
+                          stage="classification")
+        self.assertEqual(seen["body"]["temperature"], 0.0)
+
+    def test_strict_json_schema_normalizes_for_strict_endpoints(self):
+        schema = {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "confidence": {"type": "number", "minimum": 0.0,
+                               "maximum": 1.0},
+                "rationale": {"type": "string", "default": ""},
+                "format": {"type": "string"},
+                "when": {"type": "string", "format": "date"},
+                "nested": {"type": "object", "properties": {
+                    "reason": {"type": "string", "default": ""}}},
+            },
+            "required": ["confidence"],
+        }
+        strict = strict_json_schema(schema)
+        self.assertEqual(sorted(strict["required"]),
+                         sorted(strict["properties"]))
+        self.assertFalse(strict["additionalProperties"])
+        confidence = strict["properties"]["confidence"]
+        self.assertNotIn("minimum", confidence)
+        self.assertNotIn("maximum", confidence)
+        self.assertIn("minimum=0.0", confidence["description"])
+        self.assertNotIn("default", strict["properties"]["rationale"])
+        # A field named like a keyword is a field, not a constraint.
+        self.assertIn("format", strict["properties"])
+        self.assertNotIn("format", strict["properties"]["when"])
+        nested = strict["properties"]["nested"]
+        self.assertEqual(nested["required"], ["reason"])
+        self.assertFalse(nested["additionalProperties"])
 
 
 class ExampleTests(unittest.TestCase):

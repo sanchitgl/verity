@@ -114,6 +114,64 @@ def _api_key(config: ModelConfig) -> str:
     return key
 
 
+# Keywords strict structured-output endpoints disagree on. OpenAI
+# requires every property in ``required``; Anthropic rejects numeric
+# and length limits. The constraints still matter, so they move into
+# the description for the model and stay enforced locally by
+# Pydantic validation of the reply.
+_LOCAL_ONLY_CONSTRAINTS = (
+    "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum",
+    "multipleOf", "minLength", "maxLength", "minItems", "maxItems",
+    "minProperties", "maxProperties", "format",
+)
+
+
+def strict_json_schema(schema: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize a Pydantic JSON schema for strict endpoints.
+
+    Every object lists all of its properties as required with
+    ``additionalProperties`` false, defaults are dropped, and
+    constraints strict endpoints reject are described in words
+    instead. Optional meaning is preserved by nullable types in
+    the generated schemas, and every removed constraint is still
+    checked locally when the reply is validated.
+    """
+    result: dict[str, Any] = {}
+    notes: list[str] = []
+    for key, value in schema.items():
+        if key == "default":
+            continue
+        if key in _LOCAL_ONLY_CONSTRAINTS:
+            notes.append(f"{key}={value}")
+            continue
+        if key in ("properties", "$defs", "definitions") and isinstance(value, Mapping):
+            # A map of names to schemas, not a schema itself. Recurse
+            # into each named schema so a field named like a keyword
+            # survives.
+            result[key] = {
+                name: strict_json_schema(sub) if isinstance(sub, Mapping) else sub
+                for name, sub in value.items()
+            }
+        elif isinstance(value, Mapping):
+            result[key] = strict_json_schema(value)
+        elif isinstance(value, list):
+            result[key] = [
+                strict_json_schema(item) if isinstance(item, Mapping) else item
+                for item in value
+            ]
+        else:
+            result[key] = value
+    properties = result.get("properties")
+    if isinstance(properties, Mapping):
+        result["required"] = list(properties)
+        result["additionalProperties"] = False
+    if notes:
+        note = "Constraints checked locally: " + ", ".join(notes) + "."
+        existing = str(result.get("description", "")).strip()
+        result["description"] = f"{existing} {note}".strip()
+    return result
+
+
 class OpenAICompatibleProvider:
     """Chat completions over HTTP, standard library only."""
 
@@ -128,14 +186,15 @@ class OpenAICompatibleProvider:
         body: dict[str, Any] = {
             "model": config.model,
             "messages": [message.model_dump() for message in messages],
-            "temperature": config.temperature,
         }
+        if config.temperature is not None:
+            body["temperature"] = config.temperature
         if response_schema is not None:
             if config.structured_output == "json_schema":
                 body["response_format"] = {
                     "type": "json_schema",
                     "json_schema": {"name": f"{stage or 'result'}_result",
-                                    "schema": dict(response_schema),
+                                    "schema": strict_json_schema(response_schema),
                                     "strict": True},
                 }
             elif config.structured_output == "json_object":

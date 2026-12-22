@@ -35,7 +35,8 @@ from typing import Any, Mapping
 
 from pydantic import BaseModel, ValidationError
 
-from .config import DocumentClass, Stage, WorkflowConfig
+from .api import build_workflow_config
+from .config import ConfigError, DocumentClass, ResolverConfig, Stage, WorkflowConfig
 from .documents import DocumentInput
 from .prompts import (
     PROMPT_VERSION,
@@ -119,19 +120,61 @@ def check_verbatim(quote: str, page_text: str | None) -> bool | None:
     return _normalize_space(quote) in _normalize_space(page_text)
 
 
+def _is_missing(value: Any) -> bool:
+    """Null, blank text, and an empty list all mean not found."""
+    return (value is None
+            or (isinstance(value, str) and not value.strip())
+            or (isinstance(value, list) and not value))
+
+
 class Workflow:
     """A configured document intelligence workflow.
 
-    Providers are built from the config, one per enabled model
-    stage, and can be overridden in code through ``providers`` for
-    tests or custom transports. A provider with a ``decide`` method
-    and no ``complete`` method is used as a decision service for
+    Two construction paths, one pipeline. In code, the primary
+    interface::
+
+        workflow = Workflow(
+            name="dependent_verification",
+            classes=[DocumentType("marriage_certificate", "...",
+                                  MarriageCertificate, authority=2)],
+            classification=Model("ollama/llama3.2:1b"),
+            extraction=Model("gpt-4o"),
+            validation=Model("claude-sonnet-4-5"),
+            stages=Stages(orientation=False),
+        )
+
+    From a config file or a validated config object, the
+    deployment layer::
+
+        workflow = Workflow.from_toml("workflow.toml")
+        workflow = Workflow(WorkflowConfig.from_toml("workflow.toml"))
+
+    Both build the same validated ``WorkflowConfig``. Providers
+    are built from it, one per enabled model stage, and can be
+    overridden in code through ``providers`` for tests or custom
+    transports. A provider with a ``decide`` method and no
+    ``complete`` method is used as a decision service for
     orientation, classification, and validation.
     """
 
-    def __init__(self, config: WorkflowConfig,
+    def __init__(self, config: WorkflowConfig | None = None,
                  providers: Mapping[str, Any] | None = None,
-                 resolver: ConflictResolver | None = None):
+                 resolver: ConflictResolver | ResolverConfig | Any | None = None,
+                 **kwargs: Any):
+        if config is not None and kwargs:
+            raise ConfigError(
+                "pass either a WorkflowConfig or keyword construction "
+                "(classes, models, stages), not both")
+        if config is None:
+            if isinstance(resolver, (ResolverConfig, dict)):
+                kwargs.setdefault("resolver_config", resolver)
+                resolver = None
+            config = build_workflow_config(**kwargs)
+        elif isinstance(resolver, (ResolverConfig, dict)):
+            raise ConfigError(
+                "resolver config belongs in the WorkflowConfig on the "
+                "config path; pass a resolver object to override "
+                "conflict resolution in code")
         self.config = config
         overrides = dict(providers or {})
         self.providers: dict[str, Any] = {}
@@ -380,7 +423,7 @@ class Workflow:
             entry = extractions[item.name]
             field_result = result.fields[item.name]
             value = entry["value"]
-            if value is None or (isinstance(value, str) and not value.strip()):
+            if _is_missing(value):
                 if item.required:
                     field_result.problems.append(
                         f"required field {item.name} was not found")
@@ -518,7 +561,7 @@ class Workflow:
         for item in document_class.fields:
             field_result = result.fields[item.name]
             entry = extractions[item.name]
-            if entry["value"] is not None and \
+            if not _is_missing(entry["value"]) and \
                     entry["confidence"] < config.thresholds.field_min_confidence:
                 field_result.problems.append(
                     f"extraction confidence {entry['confidence']:.2f} for "
@@ -527,16 +570,16 @@ class Workflow:
             verdict = verdicts.get(item.name)
             if verdict is not None:
                 field_result.validation = verdict
-                if entry["value"] is not None and not verdict.supported:
+                if not _is_missing(entry["value"]) and not verdict.supported:
                     field_result.problems.append(
                         f"validator rejected {item.name}: {verdict.reason}")
-                elif entry["value"] is not None and \
+                elif not _is_missing(entry["value"]) and \
                         verdict.confidence < config.thresholds.validation_min_confidence:
                     field_result.problems.append(
                         f"validator confidence {verdict.confidence:.2f} for "
                         f"{item.name} is below the threshold "
                         f"{config.thresholds.validation_min_confidence:.2f}")
-            if entry["value"] is None:
+            if _is_missing(entry["value"]):
                 field_result.status = "missing" if item.required else "accepted"
             elif field_result.problems:
                 field_result.status = "rejected"

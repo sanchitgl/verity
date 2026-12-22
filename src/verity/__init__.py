@@ -1,12 +1,15 @@
-"""Verity: reliability-first configurable document intelligence.
+"""Verity: reliability-first document intelligence.
 
-Define document classes and extraction fields in one TOML config,
-toggle each workflow stage, plug in a model per stage, and get
-classified, extracted, evidence verified, validated, conflict
-resolved JSON back, with human review routing for anything
-uncertain. Every stage input and output is a Pydantic model.
-See docs/CONFIGURATION.md.
+Code first: declare extraction fields as a Contract class, bind
+contracts to document types, pick a model per stage, toggle each
+workflow stage, and get classified, extracted, evidence verified,
+validated, conflict resolved JSON back, with human review routing
+for anything uncertain. A TOML config file is the deployment
+layer over the same validated workflow. Every stage input and
+output is a Pydantic model. See docs/PYTHON_API.md and
+docs/CONFIGURATION.md.
 """
+from .api import Contract, DocumentClassSpec, DocumentType, Model, Stages
 from .config import (
     ConfigError,
     CrossFieldRule,
@@ -52,6 +55,7 @@ __version__ = "0.1.0"
 
 __all__ = [
     "AuditEntry",
+    "Contract",
     "ChatProvider",
     "ClassificationResult",
     "ConfigError",
@@ -62,6 +66,8 @@ __all__ = [
     "DecisionResult",
     "DeterministicResolver",
     "DocumentClass",
+    "DocumentClassSpec",
+    "DocumentType",
     "DocumentInput",
     "DocumentResult",
     "EvalReport",
@@ -71,6 +77,7 @@ __all__ = [
     "FieldConfig",
     "FieldResult",
     "Message",
+    "Model",
     "ModelConfig",
     "OpenAICompatibleProvider",
     "OrientationDecision",
@@ -81,6 +88,7 @@ __all__ = [
     "ResolvedField",
     "ResolverConfig",
     "Stage",
+    "Stages",
     "StageConfig",
     "TextFileParser",
     "ThresholdConfig",

@@ -40,26 +40,68 @@ from .config import DocumentClass, FieldConfig, WorkflowConfig
 _STRICT = ConfigDict(extra="forbid")
 
 
+def _scalar_annotation(kind: str, values: list[str], pattern: str) -> Any:
+    if kind == "enum":
+        return Literal[tuple(values)]  # type: ignore[valid-type]
+    if kind == "string":
+        if pattern:
+            return Annotated[StrictStr,
+                             StringConstraints(pattern=pattern)]
+        return StrictStr
+    if kind == "integer":
+        return StrictInt
+    if kind == "number":
+        return Annotated[float, Field(allow_inf_nan=False)]
+    if kind == "boolean":
+        return StrictBool
+    if kind == "date":
+        return datetime.date
+    return StrictStr  # pragma: no cover, config validation prevents this
+
+
+def _item_model(field_config: FieldConfig) -> type[BaseModel]:
+    """Nested object shape for a list of contracts.
+
+    Item fields are plain typed values. Evidence wraps the whole
+    list field, so the quote must support every item; per-item
+    evidence is not claimed.
+    """
+    members: dict[str, Any] = {}
+    for item in field_config.item_fields:
+        annotation = _value_annotation(item)
+        if item.required:
+            # _value_annotation is nullable for top-level fields so a
+            # missing value routes to review. Inside a list item the
+            # item either is that object or is wrong, so required
+            # members stay non-null.
+            annotation = _non_null(annotation)
+        members[item.name] = (annotation, ...)
+    return create_model(f"{field_config.name}_item", __config__=_STRICT,
+                        **members)
+
+
+def _non_null(annotation: Any) -> Any:
+    args = [arg for arg in getattr(annotation, "__args__", ())
+            if arg is not type(None)]
+    if len(args) == 1 and len(args) != len(getattr(annotation, "__args__", ())):
+        return args[0]
+    return annotation
+
+
 def _value_annotation(field_config: FieldConfig) -> Any:
-    kind = field_config.type
-    if kind == "enum" or field_config.values:
-        base: Any = Literal[tuple(field_config.values)]  # type: ignore[valid-type]
-    elif kind == "string":
-        if field_config.pattern:
-            base = Annotated[StrictStr,
-                             StringConstraints(pattern=field_config.pattern)]
+    if field_config.type == "list":
+        if field_config.item_fields:
+            base: Any = list[_item_model(field_config)]  # type: ignore[valid-type]
         else:
-            base = StrictStr
-    elif kind == "integer":
-        base = StrictInt
-    elif kind == "number":
-        base = Annotated[float, Field(allow_inf_nan=False)]
-    elif kind == "boolean":
-        base = StrictBool
-    elif kind == "date":
-        base = datetime.date
-    else:  # pragma: no cover, config validation prevents this
-        base = StrictStr
+            item = _scalar_annotation(field_config.item_type or "string",
+                                      field_config.values,
+                                      field_config.pattern)
+            base = list[item]  # type: ignore[valid-type]
+    elif field_config.type == "enum" or field_config.values:
+        base = _scalar_annotation("enum", field_config.values, "")
+    else:
+        base = _scalar_annotation(field_config.type, [],
+                                  field_config.pattern)
     return Optional[base]
 
 

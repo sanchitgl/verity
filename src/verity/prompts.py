@@ -56,18 +56,32 @@ def classification_messages(config: WorkflowConfig,
             Message(role="user", content=user)]
 
 
+def _type_label(item: Any) -> str:
+    if item.type != "list":
+        return item.type
+    if item.item_fields:
+        members = ", ".join(
+            f"{member.name}: {_type_label(member)}"
+            for member in item.item_fields)
+        return f"list of objects with {members}"
+    return f"list of {item.item_type}"
+
+
 def extraction_messages(document_class: DocumentClass,
                         document: DocumentInput) -> list[Message]:
     field_lines = []
     for item in document_class.fields:
         required = "required" if item.required else "optional"
-        line = f"- {item.name} ({item.type}, {required}): {item.description}"
+        line = f"- {item.name} ({_type_label(item)}, {required}): {item.description}"
         if item.values:
             line += f" Allowed values: {', '.join(item.values)}."
         if item.pattern:
             line += f" Must match pattern {item.pattern}."
-        if item.type == "date":
+        if item.type == "date" or item.item_type == "date":
             line += " Use YYYY-MM-DD."
+        if item.type == "list":
+            line += (" The evidence quote must support every item "
+                     "in the list.")
         field_lines.append(line)
     system = (
         f"You extract structured fields from a {document_class.name} document. "

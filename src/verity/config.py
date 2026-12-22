@@ -54,7 +54,10 @@ MODEL_STAGES = (Stage.ORIENTATION, Stage.CLASSIFICATION,
                 Stage.EXTRACTION, Stage.VALIDATION)
 
 ProviderName = Literal["fake", "openai_compatible", "decision_http"]
-FieldType = Literal["string", "number", "integer", "boolean", "date", "enum"]
+FieldType = Literal["string", "number", "integer", "boolean", "date", "enum",
+                    "list"]
+ScalarFieldType = Literal["string", "number", "integer", "boolean", "date",
+                          "enum"]
 StructuredOutputMode = Literal["json_schema", "json_object", "prompt_only"]
 
 
@@ -101,7 +104,11 @@ class ModelConfig(StrictModel):
     base_url: str = "https://api.openai.com/v1"
     endpoint_url: str = ""
     api_key_env: str = ""
-    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    # Omitted by default, not sent as 0.0. Some endpoints reject a
+    # temperature below their default, so only an explicit value in
+    # the config is sent. Set temperature = 0.0 for endpoints that
+    # accept it and where deterministic output matters.
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     timeout_seconds: float = Field(default=60.0, gt=0.0)
     structured_output: StructuredOutputMode = "json_schema"
     interface: Literal["auto", "chat", "decision"] = "auto"
@@ -155,18 +162,40 @@ class FieldConfig(StrictModel):
     required: bool = True
     pattern: str = ""
     values: list[str] = Field(default_factory=list)
+    # List fields: item_type for a list of scalars or enum values,
+    # item_fields for a list of nested objects. Exactly one of the
+    # two, and only when type is "list". The evidence quote covers
+    # the whole list; per-item evidence is not claimed.
+    item_type: ScalarFieldType | None = None
+    item_fields: list["FieldConfig"] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _check(self) -> "FieldConfig":
-        if self.type == "enum" and not self.values:
-            raise ValueError(f"field {self.name!r}: type 'enum' requires values")
+        if self.type == "list":
+            if bool(self.item_type) == bool(self.item_fields):
+                raise ValueError(
+                    f"field {self.name!r}: type 'list' requires exactly "
+                    "one of item_type or item_fields")
+            if self.item_type == "enum" and not self.values:
+                raise ValueError(
+                    f"field {self.name!r}: list of enum requires values")
+        else:
+            if self.item_type or self.item_fields:
+                raise ValueError(
+                    f"field {self.name!r}: item_type and item_fields "
+                    "only apply to list fields")
+            if self.type == "enum" and not self.values:
+                raise ValueError(
+                    f"field {self.name!r}: type 'enum' requires values")
         if self.pattern:
             try:
                 re.compile(self.pattern)
             except re.error as exc:
                 raise ValueError(
                     f"field {self.name!r}: invalid pattern: {exc}") from exc
-            if self.type not in ("string", "enum"):
+            stringy = self.type in ("string", "enum") or (
+                self.type == "list" and self.item_type in ("string", "enum"))
+            if not stringy:
                 raise ValueError(
                     f"field {self.name!r}: pattern only applies to string fields")
         return self
