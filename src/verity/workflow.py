@@ -380,7 +380,7 @@ class Workflow:
             entry = extractions[item.name]
             field_result = result.fields[item.name]
             value = entry["value"]
-            if value is None:
+            if value is None or (isinstance(value, str) and not value.strip()):
                 if item.required:
                     field_result.problems.append(
                         f"required field {item.name} was not found")

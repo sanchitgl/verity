@@ -11,7 +11,7 @@ model = "llama3.2:1b"
 base_url = "http://localhost:11434/v1"
 temperature = 0.0
 timeout_seconds = 300.0
-structured_output = "json_object"
+structured_output = "json_schema"
 
 
 [models.extraction]
@@ -20,7 +20,7 @@ model = "llama3.2:1b"
 base_url = "http://localhost:11434/v1"
 temperature = 0.0
 timeout_seconds = 300.0
-structured_output = "json_object"
+structured_output = "json_schema"
 
 # The certified copy rule comes first. It plants a wrong marriage year so the validation stage has an error to catch in the eval.
 
@@ -30,7 +30,7 @@ model = "llama3.2:1b"
 base_url = "http://localhost:11434/v1"
 temperature = 0.0
 timeout_seconds = 300.0
-structured_output = "json_object"
+structured_output = "json_schema"
 
 # Catches the planted wrong year on the certified copy.
 
