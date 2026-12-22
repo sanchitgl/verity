@@ -1,4 +1,4 @@
-"""Dependent verification demo, fully offline.
+"""Dependent verification demo.
 
 Runs five synthetic documents through one workflow in a single
 batch, so conflict resolution sees the same facts stated by several
@@ -8,13 +8,16 @@ gold-set eval, where a certified copy plants a wrong marriage year
 for the validation stage to catch.
 
     python examples/dependent_verification/run_demo.py
-    python examples/dependent_verification/run_demo.py workflow.ollama.toml
+    python examples/dependent_verification/run_demo.py ollama
+    python examples/dependent_verification/run_demo.py openai
+    python examples/dependent_verification/run_demo.py anthropic
 
-With no argument the demo loads workflow.toml, the offline fake
-provider config. Pass another config file name to run the same
-demo against a real model, for example workflow.ollama.toml for a
-local Ollama model. To stop paying for a stage, set it to false under
-[stages]; it will make zero model calls.
+With no argument the demo uses scripted fake rules from
+fake_rules.py and runs fully offline. The workflow itself is
+configured step by step in workflow.py: models per stage,
+document classes, fields per class, stage toggles, then
+validate. A stage toggled off with set_stages makes zero model
+calls.
 """
 from __future__ import annotations
 
@@ -22,20 +25,21 @@ import json
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
-
-from verity import Workflow, load_document, run_evals
-
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parents[1] / "src"))
+sys.path.insert(0, str(HERE))
+
+from verity import load_document, run_evals
+from workflow import build_workflow
 
 
 def main() -> int:
-    config_name = sys.argv[1] if len(sys.argv) > 1 else "workflow.toml"
-    config_path = Path(config_name)
-    if not config_path.is_absolute() and not config_path.exists():
-        config_path = HERE / config_name
-    print(f"config: {config_path}")
-    workflow = Workflow.from_toml(str(config_path))
+    choice = sys.argv[1] if len(sys.argv) > 1 else "fake"
+    if choice not in ("fake", "ollama", "openai", "anthropic"):
+        print(__doc__)
+        return 2
+    workflow = build_workflow(choice)
+    print(f"models: {choice}")
     names = ["birth_certificate", "marriage_certificate", "tax_form",
              "passport", "utility_bill"]
     documents = [load_document(HERE / "data" / f"{name}.txt") for name in names]

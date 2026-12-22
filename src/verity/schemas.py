@@ -1,7 +1,7 @@
-"""Pydantic schemas generated from config, one per stage output.
+"""Pydantic schemas generated from contracts, one per stage output.
 
 The extraction schema is the reliability core. For each document
-class, the configured fields become a generated Pydantic model in
+class, the declared fields become a generated Pydantic model in
 which every field is a nested evidence model: a strictly typed
 value, a verbatim quote, a page, and a confidence. Model output is
 validated against that generated model, so a string where an
@@ -30,7 +30,7 @@ from pydantic import (
     create_model,
 )
 
-from .config import DocumentClass, FieldConfig, WorkflowConfig
+from ._spec import _DocumentSpec, _FieldSpec, _WorkflowSpec
 
 # Extra keys are forbidden everywhere. Scalar strictness comes from
 # StrictStr, StrictInt, and StrictBool field types, so a boolean
@@ -56,10 +56,10 @@ def _scalar_annotation(kind: str, values: list[str], pattern: str) -> Any:
         return StrictBool
     if kind == "date":
         return datetime.date
-    return StrictStr  # pragma: no cover, config validation prevents this
+    return StrictStr  # pragma: no cover, spec validation prevents this
 
 
-def _item_model(field_config: FieldConfig) -> type[BaseModel]:
+def _item_model(field_spec: _FieldSpec) -> type[BaseModel]:
     """Nested object shape for a list of contracts.
 
     Item fields are plain typed values. Evidence wraps the whole
@@ -67,7 +67,7 @@ def _item_model(field_config: FieldConfig) -> type[BaseModel]:
     evidence is not claimed.
     """
     members: dict[str, Any] = {}
-    for item in field_config.item_fields:
+    for item in field_spec.item_fields:
         annotation = _value_annotation(item)
         if item.required:
             # _value_annotation is nullable for top-level fields so a
@@ -76,7 +76,7 @@ def _item_model(field_config: FieldConfig) -> type[BaseModel]:
             # members stay non-null.
             annotation = _non_null(annotation)
         members[item.name] = (annotation, ...)
-    return create_model(f"{field_config.name}_item", __config__=_STRICT,
+    return create_model(f"{field_spec.name}_item", __config__=_STRICT,
                         **members)
 
 
@@ -88,44 +88,44 @@ def _non_null(annotation: Any) -> Any:
     return annotation
 
 
-def _value_annotation(field_config: FieldConfig) -> Any:
-    if field_config.type == "list":
-        if field_config.item_fields:
-            base: Any = list[_item_model(field_config)]  # type: ignore[valid-type]
+def _value_annotation(field_spec: _FieldSpec) -> Any:
+    if field_spec.type == "list":
+        if field_spec.item_fields:
+            base: Any = list[_item_model(field_spec)]  # type: ignore[valid-type]
         else:
-            item = _scalar_annotation(field_config.item_type or "string",
-                                      field_config.values,
-                                      field_config.pattern)
+            item = _scalar_annotation(field_spec.item_type or "string",
+                                      field_spec.values,
+                                      field_spec.pattern)
             base = list[item]  # type: ignore[valid-type]
-    elif field_config.type == "enum" or field_config.values:
-        base = _scalar_annotation("enum", field_config.values, "")
+    elif field_spec.type == "enum" or field_spec.values:
+        base = _scalar_annotation("enum", field_spec.values, "")
     else:
-        base = _scalar_annotation(field_config.type, [],
-                                  field_config.pattern)
+        base = _scalar_annotation(field_spec.type, [],
+                                  field_spec.pattern)
     return Optional[base]
 
 
-def evidence_model(field_config: FieldConfig) -> type[BaseModel]:
-    """The nested evidence model for one configured field."""
+def evidence_model(field_spec: _FieldSpec) -> type[BaseModel]:
+    """The nested evidence model for one declared field."""
     return create_model(
-        f"{field_config.name}_evidence",
+        f"{field_spec.name}_evidence",
         __config__=_STRICT,
-        value=(_value_annotation(field_config), ...),
+        value=(_value_annotation(field_spec), ...),
         quote=(StrictStr, ...),
         page=(Optional[Annotated[StrictInt, Field(ge=1)]], ...),
         confidence=(Annotated[float, Field(ge=0.0, le=1.0)], ...),
     )
 
 
-def extraction_model(document_class: DocumentClass) -> type[BaseModel]:
+def extraction_model(document_spec: _DocumentSpec) -> type[BaseModel]:
     """Generated extraction output model for one document class."""
     fields_model = create_model(
-        f"{document_class.name}_fields",
+        f"{document_spec.name}_fields",
         __config__=_STRICT,
-        **{item.name: (evidence_model(item), ...) for item in document_class.fields},
+        **{item.name: (evidence_model(item), ...) for item in document_spec.fields},
     )
     return create_model(
-        f"{document_class.name}_extraction",
+        f"{document_spec.name}_extraction",
         __config__=_STRICT,
         fields=(fields_model, ...),
     )
@@ -139,8 +139,8 @@ class ClassificationOutput(BaseModel):
     rationale: StrictStr = ""
 
 
-def classification_model(config: WorkflowConfig) -> type[BaseModel]:
-    labels = tuple([item.name for item in config.classes] + ["unknown"])
+def classification_model(spec: _WorkflowSpec) -> type[BaseModel]:
+    labels = tuple([item.name for item in spec.classes] + ["unknown"])
     return create_model(
         "classification_output",
         __config__=_STRICT,

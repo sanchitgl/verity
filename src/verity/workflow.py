@@ -3,11 +3,11 @@
 Reliability is the design center, and it is enforced in layers,
 cheapest and most deterministic first:
 
-1. Config is validated by Pydantic before anything runs, including
-   which stages are enabled. A disabled stage makes zero model
-   calls and is audited as skipped by config.
+1. The workflow declared in code is validated by Pydantic before
+   anything runs, including which stages are enabled. A disabled
+   stage makes zero model calls and is audited as skipped.
 2. Every model output is validated against a Pydantic schema
-   generated from the config. Structured field-level errors go
+   generated from the contract. Structured field-level errors go
    back for exactly one repair retry; after that the document
    routes to human review with the errors attached.
 3. Deterministic evidence verification runs before any model
@@ -16,7 +16,7 @@ cheapest and most deterministic first:
    deterministic check.
 4. Model validation then asks whether the evidence supports the
    value, with its own confidence threshold.
-5. Cross-document conflicts resolve by configured authority or
+5. Cross-document conflicts resolve by declared authority or
    escalate. Arrival order never decides.
 6. Anything uncertain abstains to human review with reasons:
    low confidence at any stage, unknown class, missing required
@@ -35,8 +35,29 @@ from typing import Any, Mapping
 
 from pydantic import BaseModel, ValidationError
 
-from .api import build_workflow_config
-from .config import ConfigError, DocumentClass, ResolverConfig, Stage, WorkflowConfig
+from .api import (
+    Contract,
+    DocumentClassSetup,
+    DocumentType,
+    Model,
+    Stages,
+    _as_model,
+    contract_fields,
+    field_setup,
+    inline_field_specs,
+)
+from ._spec import (
+    CrossFieldRule,
+    EvidenceOptions,
+    ResolverOptions,
+    Stage,
+    Thresholds,
+    WorkflowError,
+    _DocumentSpec,
+    _WorkflowSection,
+    _WorkflowSpec,
+    format_validation_error,
+)
 from .documents import DocumentInput
 from .prompts import (
     PROMPT_VERSION,
@@ -127,72 +148,769 @@ def _is_missing(value: Any) -> bool:
             or (isinstance(value, list) and not value))
 
 
+class _ClassSetup:
+    """Mutable builder state for one document class."""
+
+    def __init__(self, name: str, description: str, authority: int):
+        self.name = name
+        self.description = description
+        self.authority = authority
+        self.fields: list[Any] = []
+        self.rules: list[CrossFieldRule] = []
+
+    def snapshot(self) -> DocumentClassSetup:
+        return DocumentClassSetup(
+            name=self.name, description=self.description,
+            authority=self.authority,
+            fields=tuple(field_setup(item) for item in self.fields),
+            rules=tuple(self.rules))
+
+
+_MODEL_STAGE_NAMES = ("orientation", "classification", "extraction",
+                      "validation")
+_STAGE_NAMES = tuple(stage.value for stage in Stage)
+_THRESHOLD_ALIASES = {
+    "orientation": "orientation_min_confidence",
+    "classification": "classification_min_confidence",
+    "extraction": "field_min_confidence",
+    "field": "field_min_confidence",
+    "fields": "field_min_confidence",
+    "validation": "validation_min_confidence",
+}
+_LEGACY_KWARGS = {
+    "classes", "classification", "extraction", "validation",
+    "orientation", "default_model", "stages", "thresholds",
+    "evidence", "resolver_options", "fixed_class",
+}
+
+
 class Workflow:
-    """A configured document intelligence workflow.
+    """A document intelligence workflow, configured step by step::
 
-    Two construction paths, one pipeline. In code, the primary
-    interface::
+        workflow = Workflow("dependent_verification")
 
-        workflow = Workflow(
-            name="dependent_verification",
-            classes=[DocumentType("marriage_certificate", "...",
-                                  MarriageCertificate, authority=2)],
-            classification=Model("ollama/llama3.2:1b"),
-            extraction=Model("gpt-4o"),
-            validation=Model("claude-sonnet-4-5"),
-            stages=Stages(orientation=False),
-        )
+        # Step 1: models, one per stage, each set separately.
+        workflow.set_model("classification", Model("ollama/llama3.2:1b"))
+        workflow.set_model("extraction", Model("gpt-4o"))
+        workflow.set_model("validation", Model("claude-sonnet-4-5"))
 
-    From a config file or a validated config object, the
-    deployment layer::
+        # Step 2: classification. Add document classes one at a time.
+        workflow.add_document_class(
+            "marriage_certificate",
+            description="A government record of a marriage.",
+            authority=2)
+        workflow.add_document_class(
+            "other", description="Anything else.", authority=0)
 
-        workflow = Workflow.from_toml("workflow.toml")
-        workflow = Workflow(WorkflowConfig.from_toml("workflow.toml"))
+        # Step 3: extraction. Add fields to each document class.
+        workflow.add_fields("marriage_certificate", MarriageCertificate)
 
-    Both build the same validated ``WorkflowConfig``. Providers
-    are built from it, one per enabled model stage, and can be
-    overridden in code through ``providers`` for tests or custom
-    transports. A provider with a ``decide`` method and no
-    ``complete`` method is used as a decision service for
-    orientation, classification, and validation.
+        # Step 4: stages and options, each section separately.
+        workflow.set_stages(orientation=False)
+
+        # Step 5: validate and run.
+        workflow.validate()
+        result = workflow.run(documents)
+
+    Every setter returns the workflow, so calls can chain, and
+    every section is inspectable through ``models``,
+    ``document_classes``, ``stages``, ``thresholds``, and
+    ``summary()``. Changing any section after ``validate()`` marks
+    the workflow not ready again; ``run()`` validates first either
+    way. Setup errors name the missing step and the exact call
+    that fixes it.
+
+    The one-shot constructor form,
+    ``Workflow(name=..., classes=[DocumentType(...)],
+    classification=..., extraction=..., validation=...)``, still
+    works as a convenience and validates immediately. The builder
+    above is the primary path.
     """
 
-    def __init__(self, config: WorkflowConfig | None = None,
+    def __init__(self, name: str = "workflow", *,
                  providers: Mapping[str, Any] | None = None,
-                 resolver: ConflictResolver | ResolverConfig | Any | None = None,
+                 resolver: ConflictResolver | ResolverOptions | dict | None = None,
                  **kwargs: Any):
-        if config is not None and kwargs:
-            raise ConfigError(
-                "pass either a WorkflowConfig or keyword construction "
-                "(classes, models, stages), not both")
-        if config is None:
-            if isinstance(resolver, (ResolverConfig, dict)):
-                kwargs.setdefault("resolver_config", resolver)
-                resolver = None
-            config = build_workflow_config(**kwargs)
-        elif isinstance(resolver, (ResolverConfig, dict)):
-            raise ConfigError(
-                "resolver config belongs in the WorkflowConfig on the "
-                "config path; pass a resolver object to override "
-                "conflict resolution in code")
-        self.config = config
-        overrides = dict(providers or {})
+        if not isinstance(name, str):
+            raise TypeError(
+                "Workflow name must be a string, for example "
+                "Workflow('dependent_verification'); configure the "
+                "rest step by step with set_model, "
+                "add_document_class, and add_fields")
+        if "name" in kwargs:
+            name = kwargs.pop("name")
+            if not isinstance(name, str):
+                raise TypeError("Workflow name must be a string")
+        unknown = sorted(set(kwargs) - _LEGACY_KWARGS)
+        if unknown:
+            raise TypeError(
+                f"Workflow got unknown argument(s) {', '.join(unknown)}; "
+                "configure step by step with set_model, "
+                "add_document_class, add_fields, set_stages, "
+                "set_thresholds, and set_evidence")
+        self._name = name
+        self._models: dict[str, Any] = {}
+        self._default_model: Any = None
+        self._classes: dict[str, _ClassSetup] = {}
+        self._stages = Stages()
+        self._thresholds = Thresholds()
+        self._evidence = EvidenceOptions()
+        self._resolver_options = ResolverOptions()
+        self._fixed_class = ""
+        self._provider_overrides: dict[str, Any] = dict(providers or {})
+        self._custom_resolver: ConflictResolver | None = None
         self.providers: dict[str, Any] = {}
+        self.resolver: ConflictResolver = DeterministicResolver()
+        self._built_spec: Any = None
+        self._extraction_models: dict[str, type[BaseModel]] = {}
+        if isinstance(resolver, (ResolverOptions, dict)):
+            kwargs.setdefault("resolver_options", resolver)
+        elif resolver is not None:
+            self._custom_resolver = resolver
+            self.resolver = resolver
+        if kwargs:
+            self._apply_legacy_kwargs(kwargs)
+            self.validate()
+
+    def _apply_legacy_kwargs(self, kwargs: dict[str, Any]) -> None:
+        for item in kwargs.pop("classes", None) or []:
+            if not isinstance(item, DocumentType):
+                raise WorkflowError(
+                    "Step 2: classes entries must be DocumentType(...); "
+                    "or add classes one at a time with "
+                    "add_document_class(name, description=...)")
+            self.add_document_class(item)
+        for stage_name in _MODEL_STAGE_NAMES:
+            if kwargs.get(stage_name) is not None:
+                self.set_model(stage_name, kwargs.pop(stage_name))
+            else:
+                kwargs.pop(stage_name, None)
+        if kwargs.get("default_model") is not None:
+            self.set_default_model(kwargs.pop("default_model"))
+        else:
+            kwargs.pop("default_model", None)
+        if kwargs.get("stages") is not None:
+            self.set_stages(kwargs.pop("stages"))
+        else:
+            kwargs.pop("stages", None)
+        if kwargs.get("thresholds") is not None:
+            thresholds = kwargs.pop("thresholds")
+            if isinstance(thresholds, dict):
+                self.set_thresholds(**thresholds)
+            else:
+                self.set_thresholds(thresholds)
+        else:
+            kwargs.pop("thresholds", None)
+        if kwargs.get("evidence") is not None:
+            evidence = kwargs.pop("evidence")
+            if isinstance(evidence, dict):
+                self.set_evidence(**evidence)
+            else:
+                self.set_evidence(evidence)
+        else:
+            kwargs.pop("evidence", None)
+        if kwargs.get("resolver_options") is not None:
+            options = kwargs.pop("resolver_options")
+            if isinstance(options, dict):
+                self.set_resolver_options(**options)
+            else:
+                self.set_resolver_options(options)
+        else:
+            kwargs.pop("resolver_options", None)
+        if kwargs.get("fixed_class"):
+            self.set_fixed_class(kwargs.pop("fixed_class"))
+
+    # inspectable state
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
+    def models(self) -> dict[str, Any]:
+        """Stage models set so far, plus ``default`` when set."""
+        found = dict(self._models)
+        if self._default_model is not None:
+            found["default"] = self._default_model
+        return found
+
+    @property
+    def document_classes(self) -> list[DocumentClassSetup]:
+        """Document classes added so far, with their fields."""
+        return [item.snapshot() for item in self._classes.values()]
+
+    @property
+    def stages(self) -> Stages:
+        return self._stages
+
+    @property
+    def thresholds(self) -> Thresholds:
+        return self._thresholds
+
+    @property
+    def evidence(self) -> EvidenceOptions:
+        return self._evidence
+
+    @property
+    def is_ready(self) -> bool:
+        """True after validate() with no setup change since."""
+        return self._built_spec is not None
+
+    @property
+    def _spec(self) -> Any:
+        if self._built_spec is None:
+            raise WorkflowError(
+                "Step 5 incomplete: workflow is not validated yet. "
+                "Call workflow.validate() after steps 1 to 4, or "
+                "just call workflow.run(documents).")
+        return self._built_spec
+
+    @_spec.setter
+    def _spec(self, value: Any) -> None:
+        self._built_spec = value
+
+    def summary(self) -> str:
+        """Setup progress, one line per step."""
+        model_names = ", ".join(sorted(self.models)) or "none set"
+        class_bits = []
+        for item in self.document_classes:
+            fields = ", ".join(item.field_names) or "no fields yet"
+            class_bits.append(f"{item.name} ({fields})")
+        enabled = ", ".join(
+            stage.value for stage in self._stages.enabled_stages())
+        return "\n".join([
+            f"Workflow {self._name!r}",
+            f"Step 1 models: {model_names}",
+            "Step 2 document classes: "
+            + (", ".join(item.name for item in self.document_classes)
+               or "none added yet"),
+            "Step 3 extraction fields: "
+            + ("; ".join(class_bits) or "none added yet"),
+            f"Step 4 stages enabled: {enabled}",
+            f"Step 5 validated: {'yes' if self.is_ready else 'not yet'}",
+        ])
+
+    def __repr__(self) -> str:
+        fields = sum(len(item.fields) for item in self._classes.values())
+        return (f"Workflow({self._name!r}, "
+                f"models={sorted(self.models)!r}, "
+                f"document_classes={list(self._classes)!r}, "
+                f"fields={fields}, ready={self.is_ready})")
+
+    def _changed(self) -> None:
+        self._built_spec = None
+        self.providers = {}
+        self._extraction_models = {}
+
+    # Step 1: models
+
+    def set_model(self, stage: str | Stage, model: Any) -> "Workflow":
+        """Set the model for one stage. Step 1, one stage at a time.
+
+        Stages that take a model are orientation, classification,
+        extraction, and validation. Evidence verification and
+        conflict resolution are deterministic and take no model.
+        Pass ``None`` to clear a stage model.
+        """
+        stage_name = stage.value if isinstance(stage, Stage) else stage
+        if stage_name == "default":
+            return self.set_default_model(model)
+        if stage_name not in _MODEL_STAGE_NAMES:
+            raise WorkflowError(
+                f"Step 1: unknown stage {stage_name!r} for set_model. "
+                "Stages that take a model are "
+                f"{', '.join(_MODEL_STAGE_NAMES)}. Evidence "
+                "verification and conflict resolution are "
+                "deterministic and take no model. Example: "
+                "workflow.set_model('extraction', Model('gpt-4o'))")
+        if model is None:
+            self._models.pop(stage_name, None)
+        else:
+            self._models[stage_name] = _as_model(model)
+        self._changed()
+        return self
+
+    def set_models(self, *, default: Any = None,
+                   default_model: Any = None,
+                   **stage_models: Any) -> "Workflow":
+        """Set several stage models at once. Step 1 convenience."""
+        for stage_name, model in stage_models.items():
+            self.set_model(stage_name, model)
+        chosen = default_model if default_model is not None else default
+        if chosen is not None:
+            self.set_default_model(chosen)
+        return self
+
+    def set_default_model(self, model: Any) -> "Workflow":
+        """Model every stage inherits unless it has its own. Step 1."""
+        self._default_model = None if model is None else _as_model(model)
+        self._changed()
+        return self
+
+    def set_provider(self, stage: str | Stage, provider: Any) -> "Workflow":
+        """Provider object override for one stage, for tests or
+        custom transports. Step 1 advanced option."""
+        stage_name = stage.value if isinstance(stage, Stage) else stage
+        if stage_name not in _MODEL_STAGE_NAMES:
+            raise WorkflowError(
+                f"Step 1: unknown stage {stage_name!r} for "
+                f"set_provider. Valid stages are "
+                f"{', '.join(_MODEL_STAGE_NAMES)}.")
+        if provider is None:
+            self._provider_overrides.pop(stage_name, None)
+        else:
+            self._provider_overrides[stage_name] = provider
+        self._changed()
+        return self
+
+    # Step 2: classification document classes
+
+    def add_document_class(
+            self, name: str | DocumentType, description: str = "",
+            contract: type[Contract] | None = None, *,
+            authority: int = 1,
+            rules: list[CrossFieldRule] | None = None) -> "Workflow":
+        """Add one document class for classification. Step 2.
+
+        ``description`` is written for the classifier: what this
+        document is and how it differs from the other classes.
+        ``authority`` ranks the class in conflict resolution.
+        Fields are added separately in step 3 with ``add_fields``;
+        passing ``contract`` here is a shortcut that does both.
+        """
+        if isinstance(name, DocumentType):
+            item = name
+            name, description, contract = item.name, item.description, item.contract
+            authority, rules = item.authority, list(item.rules)
+        if not isinstance(name, str) or not re.match(
+                r"^[a-z][a-z0-9_]*$", name):
+            raise WorkflowError(
+                f"Step 2: document class name must be lowercase "
+                f"snake_case, got {name!r}. Example: "
+                "workflow.add_document_class('marriage_certificate', "
+                "description='...', authority=2)")
+        if name in self._classes:
+            raise WorkflowError(
+                f"Step 2: document class {name!r} was already added. "
+                "Add each class once, then add its fields with "
+                f"workflow.add_fields({name!r}, YourContract). "
+                f"Classes so far: {', '.join(self._classes)}")
+        if isinstance(authority, bool) or not isinstance(authority, int) \
+                or authority < 0:
+            raise WorkflowError(
+                f"Step 2: authority for {name!r} must be a whole "
+                f"number of 0 or more, got {authority!r}")
+        setup = _ClassSetup(name, description, authority)
+        self._classes[name] = setup
+        self._changed()
+        if contract is not None:
+            self.add_fields(name, contract)
+        for rule in rules or []:
+            self.add_rule(name, rule)
+        return self
+
+    def _class_setup(self, class_name: str, step: int) -> _ClassSetup:
+        setup = self._classes.get(class_name)
+        if setup is None:
+            known = ", ".join(self._classes) or "none yet"
+            raise WorkflowError(
+                f"Step {step}: document class {class_name!r} has not "
+                "been added. Add it first in step 2: "
+                f"workflow.add_document_class({class_name!r}, "
+                f"description='...'). Classes so far: {known}")
+        return setup
+
+    # Step 3: extraction fields
+
+    def add_fields(self, class_name: str,
+                   contract: type[Contract] | dict[str, Any] | None = None,
+                   **inline_fields: Any) -> "Workflow":
+        """Add extraction fields to one document class. Step 3.
+
+        Two ways, mixable across calls:
+
+        - A contract class: ``add_fields("marriage_certificate",
+          MarriageCertificate)``.
+        - Inline types: ``add_fields("tax_form",
+          taxpayer_name=str, tax_year=int,
+          dependent_name=Optional[str])``, with metadata as
+          ``(str, Field(description="..."))``.
+
+        Evidence is automatic either way: every field must arrive
+        with a verbatim quote, a page, and a confidence.
+        """
+        setup = self._class_setup(class_name, step=3)
+        specs: list[Any] = []
+        if contract is not None:
+            if isinstance(contract, dict):
+                specs.extend(inline_field_specs(contract))
+            else:
+                specs.extend(contract_fields(contract))
+        if inline_fields:
+            specs.extend(inline_field_specs(inline_fields))
+        if not specs:
+            raise WorkflowError(
+                f"Step 3: no fields given for {class_name!r}. Pass a "
+                "contract class, for example "
+                f"workflow.add_fields({class_name!r}, YourContract), "
+                "or inline types, for example "
+                f"workflow.add_fields({class_name!r}, holder_name=str)")
+        existing = {item.name for item in setup.fields}
+        seen: set[str] = set()
+        for spec in specs:
+            if spec.name in existing or spec.name in seen:
+                raise WorkflowError(
+                    f"Step 3: field {spec.name!r} was already added "
+                    f"to {class_name!r}. Fields so far: "
+                    f"{', '.join(item.name for item in setup.fields)}")
+            seen.add(spec.name)
+        setup.fields.extend(specs)
+        self._changed()
+        return self
+
+    def add_field(self, class_name: str, field_name: str,
+                  field_type: Any, *, description: str = "",
+                  required: bool = True,
+                  pattern: str = "") -> "Workflow":
+        """Add one extraction field. Step 3, one field at a time."""
+        options: dict[str, Any] = {"description": description,
+                                   "required": required}
+        if pattern:
+            options["pattern"] = pattern
+        return self.add_fields(class_name,
+                               **{field_name: (field_type, options)})
+
+    def add_rule(self, class_name: str,
+                 rule: CrossFieldRule | str, other: str = "", *,
+                 kind: str = "date_before",
+                 description: str = "") -> "Workflow":
+        """Add a deterministic cross-field rule to a class. Step 3.
+
+        ``add_rule("passport", "date_of_birth", "expiry_date")``
+        requires the first date to be before the second. A
+        ``CrossFieldRule`` object is also accepted.
+        """
+        setup = self._class_setup(class_name, step=3)
+        if isinstance(rule, CrossFieldRule):
+            if other:
+                raise WorkflowError(
+                    "Step 3: pass either a CrossFieldRule or two field "
+                    "names to add_rule, not both")
+            chosen = rule
+        else:
+            if not other:
+                raise WorkflowError(
+                    "Step 3: add_rule needs two field names, for "
+                    "example workflow.add_rule('passport', "
+                    "'date_of_birth', 'expiry_date')")
+            try:
+                chosen = CrossFieldRule(kind=kind, field=rule,
+                                        other=other,
+                                        description=description)
+            except Exception as exc:
+                raise WorkflowError(f"Step 3: invalid rule: {exc}") from exc
+        setup.rules.append(chosen)
+        self._changed()
+        return self
+
+    # Step 4: stages and options
+
+    def set_stages(self, stages: Stages | dict[str, bool] | None = None,
+                   **toggles: bool) -> "Workflow":
+        """Toggle workflow stages. Step 4.
+
+        ``set_stages(orientation=False, validation=False)``. A
+        disabled stage makes zero model calls and needs no model.
+        """
+        values: dict[str, Any] = {}
+        if stages is not None:
+            if isinstance(stages, Stages):
+                values.update(stages.model_dump())
+            elif isinstance(stages, dict):
+                values.update(stages)
+            else:
+                raise WorkflowError(
+                    "Step 4: set_stages takes toggles such as "
+                    "set_stages(orientation=False), a Stages object, "
+                    "or a dict of stage toggles")
+        values.update(toggles)
+        unknown = sorted(set(values) - set(_STAGE_NAMES))
+        if unknown:
+            raise WorkflowError(
+                f"Step 4: unknown stage(s) {', '.join(unknown)} in "
+                f"set_stages. Valid stages are {', '.join(_STAGE_NAMES)}")
+        merged = self._stages.model_dump()
+        merged.update(values)
+        try:
+            self._stages = Stages(**merged)
+        except Exception as exc:
+            raise WorkflowError(f"Step 4: invalid stage toggles: {exc}") from exc
+        self._changed()
+        return self
+
+    def set_thresholds(self, thresholds: Thresholds | dict[str, Any] | None = None,
+                       **values: Any) -> "Workflow":
+        """Confidence thresholds. Step 4.
+
+        Short names map to the real fields: ``classification``,
+        ``extraction`` or ``field``, ``validation``, and
+        ``orientation`` set the matching minimum confidence. The
+        full names, such as ``classification_min_confidence``, and
+        ``review_unknown_class`` also work. Below a threshold the
+        workflow abstains to human review instead of guessing.
+        """
+        updates: dict[str, Any] = {}
+        if thresholds is not None:
+            if isinstance(thresholds, Thresholds):
+                updates.update(thresholds.model_dump())
+            elif isinstance(thresholds, dict):
+                updates.update(thresholds)
+            else:
+                raise WorkflowError(
+                    "Step 4: set_thresholds takes values such as "
+                    "set_thresholds(classification=0.7), a Thresholds "
+                    "object, or a dict")
+        updates.update(values)
+        renamed: dict[str, Any] = {}
+        valid = set(Thresholds.model_fields) | set(_THRESHOLD_ALIASES)
+        for key, value in updates.items():
+            if key not in valid:
+                raise WorkflowError(
+                    f"Step 4: unknown threshold {key!r}. Use "
+                    "classification, extraction, validation, or "
+                    "orientation for minimum confidence, or the full "
+                    f"names: {', '.join(sorted(Thresholds.model_fields))}")
+            renamed[_THRESHOLD_ALIASES.get(key, key)] = value
+        merged = self._thresholds.model_dump()
+        merged.update(renamed)
+        try:
+            self._thresholds = Thresholds(**merged)
+        except Exception as exc:
+            raise WorkflowError(f"Step 4: invalid thresholds: {exc}") from exc
+        self._changed()
+        return self
+
+    def set_evidence(self, evidence: EvidenceOptions | dict[str, Any] | None = None,
+                     **values: Any) -> "Workflow":
+        """Evidence verification options. Step 4.
+
+        ``set_evidence(require_verbatim=True)`` is the default: the
+        quote must appear on the cited page. Set it to False only
+        when page text is unavailable to check against.
+        """
+        updates: dict[str, Any] = {}
+        if evidence is not None:
+            if isinstance(evidence, EvidenceOptions):
+                updates.update(evidence.model_dump())
+            elif isinstance(evidence, dict):
+                updates.update(evidence)
+            else:
+                raise WorkflowError(
+                    "Step 4: set_evidence takes values such as "
+                    "set_evidence(require_verbatim=True), an "
+                    "EvidenceOptions object, or a dict")
+        updates.update(values)
+        unknown = sorted(set(updates) - set(EvidenceOptions.model_fields))
+        if unknown:
+            raise WorkflowError(
+                f"Step 4: unknown evidence option(s) "
+                f"{', '.join(unknown)}. Valid options are "
+                f"{', '.join(sorted(EvidenceOptions.model_fields))}")
+        merged = self._evidence.model_dump()
+        merged.update(updates)
+        try:
+            self._evidence = EvidenceOptions(**merged)
+        except Exception as exc:
+            raise WorkflowError(f"Step 4: invalid evidence options: {exc}") from exc
+        self._changed()
+        return self
+
+    def set_resolver_options(
+            self, options: ResolverOptions | dict[str, Any] | None = None,
+            **values: Any) -> "Workflow":
+        """Conflict resolution options. Step 4."""
+        updates: dict[str, Any] = {}
+        if options is not None:
+            if isinstance(options, ResolverOptions):
+                updates.update(options.model_dump())
+            elif isinstance(options, dict):
+                updates.update(options)
+            else:
+                raise WorkflowError(
+                    "Step 4: set_resolver_options takes values such as "
+                    "set_resolver_options(mode='deterministic'), a "
+                    "ResolverOptions object, or a dict")
+        updates.update(values)
+        unknown = sorted(set(updates) - set(ResolverOptions.model_fields))
+        if unknown:
+            raise WorkflowError(
+                f"Step 4: unknown resolver option(s) "
+                f"{', '.join(unknown)}. Valid options are "
+                f"{', '.join(sorted(ResolverOptions.model_fields))}")
+        merged = self._resolver_options.model_dump()
+        merged.update(updates)
+        try:
+            self._resolver_options = ResolverOptions(**merged)
+        except Exception as exc:
+            raise WorkflowError(
+                f"Step 4: invalid resolver options: {exc}") from exc
+        self._changed()
+        return self
+
+    def set_resolver(self, resolver: ConflictResolver) -> "Workflow":
+        """Custom conflict resolver object. Step 4 advanced option."""
+        self._custom_resolver = resolver
+        self.resolver = resolver
+        self._changed()
+        return self
+
+    def set_fixed_class(self, class_name: str) -> "Workflow":
+        """Skip classification by fixing the document class. Step 4.
+
+        Use with ``set_stages(classification=False)`` when every
+        document is already known to be one class. Pass an empty
+        string to clear.
+        """
+        self._fixed_class = class_name or ""
+        self._changed()
+        return self
+
+    # Step 5: validate and run
+
+    def validate(self) -> "Workflow":
+        """Check every step and prepare providers. Step 5.
+
+        All problems found are reported together, each naming its
+        step and the exact call that fixes it. ``run()`` calls this
+        first, so calling it directly is optional and useful for
+        failing fast at startup.
+        """
+        problems: list[str] = []
+        stages = self._stages
+        for stage_name in _MODEL_STAGE_NAMES:
+            if not getattr(stages, stage_name):
+                continue
+            if stage_name in self._models or self._default_model is not None \
+                    or stage_name in self._provider_overrides:
+                continue
+            problems.append(
+                f"Step 1 incomplete: no model set for {stage_name}. "
+                f"Call workflow.set_model({stage_name!r}, Model(...)), "
+                "set a default with workflow.set_default_model("
+                f"Model(...)), or disable the stage with "
+                f"workflow.set_stages({stage_name}=False).")
+        extraction_model = self._models.get(
+            "extraction", self._default_model)
+        if stages.extraction and extraction_model is not None and (
+                extraction_model.provider == "decision_http"
+                or extraction_model.interface == "decision"):
+            problems.append(
+                "Step 1: the extraction stage needs a chat model; "
+                "decision services cannot extract fields and "
+                "evidence. Call workflow.set_model('extraction', "
+                "Model('gpt-4o')) or another chat model.")
+        if not self._classes:
+            problems.append(
+                "Step 2 incomplete: no document classes added. Call "
+                "workflow.add_document_class('marriage_certificate', "
+                "description='...', authority=2) for each class the "
+                "classifier should assign.")
+        if self._fixed_class and self._fixed_class not in self._classes:
+            problems.append(
+                f"Step 2: fixed class {self._fixed_class!r} was not "
+                "added. Add it with workflow.add_document_class("
+                f"{self._fixed_class!r}, description='...'), or clear "
+                "it with workflow.set_fixed_class('').")
+        if stages.extraction and self._classes:
+            if not any(item.fields for item in self._classes.values()):
+                problems.append(
+                    "Step 3 incomplete: extraction is enabled but no "
+                    "document class has fields. Call "
+                    "workflow.add_fields('<class>', YourContract) or "
+                    "add inline fields, or disable extraction with "
+                    "workflow.set_stages(extraction=False, "
+                    "validation=False, evidence_verification=False, "
+                    "conflict_resolution=False).")
+            elif self._fixed_class in self._classes and \
+                    not self._classes[self._fixed_class].fields:
+                problems.append(
+                    f"Step 3 incomplete: fixed class "
+                    f"{self._fixed_class!r} has no extraction fields. "
+                    f"Call workflow.add_fields({self._fixed_class!r}, "
+                    "YourContract).")
+        for item in self._classes.values():
+            known = {field.name for field in item.fields}
+            for rule in item.rules:
+                for ref in (rule.field, rule.other):
+                    if ref not in known:
+                        problems.append(
+                            f"Step 3: rule on {item.name!r} references "
+                            f"field {ref!r}, which was not added. Add "
+                            f"it with workflow.add_fields({item.name!r}, "
+                            f"{ref}=date) or fix the rule.")
+        if stages.extraction and not stages.classification \
+                and not self._fixed_class:
+            problems.append(
+                "Step 4: extraction needs classification enabled or a "
+                "fixed class, so the workflow knows which fields to "
+                "extract. Call workflow.set_stages("
+                "classification=True) and set its model in step 1, or "
+                "workflow.set_fixed_class('<class>') with "
+                "set_stages(classification=False).")
+        for stage_name, label in (
+                ("evidence_verification", "evidence verification"),
+                ("validation", "validation"),
+                ("conflict_resolution", "conflict resolution")):
+            if getattr(stages, stage_name) and not stages.extraction:
+                problems.append(
+                    f"Step 4: {label} needs extraction enabled. Call "
+                    "workflow.set_stages(extraction=True), or disable "
+                    f"it with workflow.set_stages({stage_name}=False).")
+        if problems:
+            raise WorkflowError(
+                "Workflow setup is incomplete:\n"
+                + "\n".join(f"- {problem}" for problem in problems)
+                + "\nCurrent setup:\n" + self.summary())
+        models = dict(self._models)
+        if self._default_model is not None:
+            models["default"] = self._default_model
+        for stage_name in self._provider_overrides:
+            models.setdefault(stage_name, Model("fake"))
+        try:
+            spec = _WorkflowSpec(
+                workflow=_WorkflowSection(name=self._name,
+                                          fixed_class=self._fixed_class),
+                stages=self._stages,
+                models=models,
+                classes=[_DocumentSpec(
+                    name=item.name, description=item.description,
+                    authority=item.authority, fields=list(item.fields),
+                    rules=list(item.rules))
+                    for item in self._classes.values()],
+                evidence=self._evidence,
+                thresholds=self._thresholds,
+                resolver=self._resolver_options,
+            )
+        except ValidationError as exc:
+            raise WorkflowError(
+                "Step 5: workflow setup failed validation:\n"
+                + format_validation_error(exc)) from exc
+        self._built_spec = spec
+        self.providers = {}
         for stage in (Stage.ORIENTATION, Stage.CLASSIFICATION,
                       Stage.EXTRACTION, Stage.VALIDATION):
-            if not config.stages.enabled(stage):
+            if not spec.stages.enabled(stage):
                 continue
-            if stage.value in overrides:
-                self.providers[stage.value] = overrides[stage.value]
+            if stage.value in self._provider_overrides:
+                self.providers[stage.value] = \
+                    self._provider_overrides[stage.value]
             else:
                 self.providers[stage.value] = build_provider(
-                    config.model_for(stage))
-        self.resolver = resolver or DeterministicResolver()
-        self._extraction_models: dict[str, type[BaseModel]] = {}
+                    spec.model_for(stage))
+        self.resolver = self._custom_resolver or DeterministicResolver()
+        self._extraction_models = {}
+        return self
 
-    @classmethod
-    def from_toml(cls, path: str) -> "Workflow":
-        return cls(WorkflowConfig.from_toml(path))
 
     # audit helpers
 
@@ -203,7 +921,7 @@ class Workflow:
                                 decision=decision, **kwargs))
 
     def _skip(self, audit: list[AuditEntry], stage: Stage, doc_id: str) -> None:
-        self._audit(audit, stage, doc_id, "skipped by config")
+        self._audit(audit, stage, doc_id, "skipped by stage toggle")
 
     # structured model calls
 
@@ -257,9 +975,9 @@ class Workflow:
         return result
 
     def _uses_decision(self, stage: Stage) -> bool:
-        """Decision shape when config says so, or the provider only decides."""
+        """Decision shape when declared so, or the provider only decides."""
         provider = self.providers[stage.value]
-        interface = self.config.model_for(stage).interface
+        interface = self._spec.model_for(stage).interface
         if interface == "decision":
             return True
         if interface == "chat":
@@ -316,8 +1034,8 @@ class Workflow:
         if not self._uses_decision(Stage.CLASSIFICATION):
             output = self._call_structured(
                 Stage.CLASSIFICATION, document.doc_id,
-                classification_messages(self.config, document),
-                classification_model(self.config), audit, calls)
+                classification_messages(self._spec, document),
+                classification_model(self._spec), audit, calls)
             return ClassificationResult(
                 document_class=output.document_class,  # type: ignore[attr-defined]
                 confidence=output.confidence,  # type: ignore[attr-defined]
@@ -327,13 +1045,13 @@ class Workflow:
             "input": {
                 "doc_id": document.doc_id,
                 "classes": [{"name": item.name, "description": item.description}
-                            for item in self.config.classes],
+                            for item in self._spec.classes],
                 "text": document.render(),
             },
         }
         result = self._decide(Stage.CLASSIFICATION, document.doc_id,
                               payload, audit, calls)
-        allowed = [item.name for item in self.config.classes] + ["unknown"]
+        allowed = [item.name for item in self._spec.classes] + ["unknown"]
         if result.label not in allowed:
             raise StructuredOutputError(
                 f"classification decision label must be one of "
@@ -342,7 +1060,7 @@ class Workflow:
                                     confidence=result.confidence,
                                     rationale=result.reason, source="decision")
 
-    def _extract(self, document: DocumentInput, document_class: DocumentClass,
+    def _extract(self, document: DocumentInput, document_spec: _DocumentSpec,
                  audit: list[AuditEntry],
                  calls: dict[str, int]) -> dict[str, dict[str, Any]]:
         provider = self.providers[Stage.EXTRACTION.value]
@@ -350,26 +1068,26 @@ class Workflow:
             raise ProviderError(
                 "the extraction stage needs a chat provider with a complete "
                 "method; decision services cannot extract fields and evidence")
-        model = self._extraction_models.get(document_class.name)
+        model = self._extraction_models.get(document_spec.name)
         if model is None:
-            model = extraction_model(document_class)
-            self._extraction_models[document_class.name] = model
+            model = extraction_model(document_spec)
+            self._extraction_models[document_spec.name] = model
         output = self._call_structured(
             Stage.EXTRACTION, document.doc_id,
-            extraction_messages(document_class, document), model, audit, calls)
+            extraction_messages(document_spec, document), model, audit, calls)
         dumped = output.model_dump(mode="json")
         return dumped["fields"]
 
     def _validate_with_model(self, document: DocumentInput,
-                             document_class: DocumentClass,
+                             document_spec: _DocumentSpec,
                              extractions: Mapping[str, Mapping[str, Any]],
                              audit: list[AuditEntry],
                              calls: dict[str, int]) -> dict[str, ValidationVerdict]:
-        names = [item.name for item in document_class.fields]
+        names = [item.name for item in document_spec.fields]
         if not self._uses_decision(Stage.VALIDATION):
             output = self._call_structured(
                 Stage.VALIDATION, document.doc_id,
-                validation_messages(document_class, extractions),
+                validation_messages(document_spec, extractions),
                 ValidationOutput, audit, calls)
             assert isinstance(output, ValidationOutput)
             verdicts: dict[str, ValidationVerdict] = {}
@@ -386,7 +1104,7 @@ class Workflow:
                     f"validation results are missing fields: {', '.join(missing)}")
             return verdicts
         verdicts = {}
-        for item in document_class.fields:
+        for item in document_spec.fields:
             entry = extractions.get(item.name, {})
             payload = {
                 "stage": "validation", "task": "evidence_support",
@@ -408,7 +1126,7 @@ class Workflow:
     # deterministic verification
 
     def _deterministic_problems(self, document: DocumentInput,
-                                document_class: DocumentClass,
+                                document_spec: _DocumentSpec,
                                 extractions: Mapping[str, Mapping[str, Any]],
                                 result: DocumentResult) -> None:
         """Verbatim, required, and cross-field checks. No model involved.
@@ -416,10 +1134,10 @@ class Workflow:
         Type, pattern, and enum checks already happened in the
         generated Pydantic schema; this layer checks what a schema
         cannot: that the quote is really on the cited page, that
-        required fields were found, and that configured cross-field
+        required fields were found, and that declared cross-field
         rules hold.
         """
-        for item in document_class.fields:
+        for item in document_spec.fields:
             entry = extractions[item.name]
             field_result = result.fields[item.name]
             value = entry["value"]
@@ -435,11 +1153,11 @@ class Workflow:
                 field_result.problems.append(
                     f"evidence quote for {item.name} does not appear verbatim "
                     f"on page {entry['page']}")
-            elif verbatim is None and self.config.evidence.require_verbatim:
+            elif verbatim is None and self._spec.evidence.require_verbatim:
                 field_result.problems.append(
                     f"evidence for {item.name} cannot be verified: "
                     f"page {entry['page']} text is unavailable")
-        for rule in document_class.rules:
+        for rule in document_spec.rules:
             first = extractions.get(rule.field, {}).get("value")
             second = extractions.get(rule.other, {}).get("value")
             if first is None or second is None:
@@ -462,8 +1180,8 @@ class Workflow:
     def _process_document(self, document: DocumentInput,
                           audit: list[AuditEntry],
                           calls: dict[str, int]) -> DocumentResult:
-        config = self.config
-        stages = config.stages
+        spec = self._spec
+        stages = spec.stages
         result = DocumentResult(doc_id=document.doc_id)
 
         if stages.orientation:
@@ -473,11 +1191,11 @@ class Workflow:
                 result.reasons.append(f"orientation failed: {exc}")
                 return result
             for decision in result.orientation:
-                if decision.confidence < config.thresholds.orientation_min_confidence:
+                if decision.confidence < spec.thresholds.orientation_min_confidence:
                     result.reasons.append(
                         f"orientation confidence {decision.confidence:.2f} for "
                         f"page {decision.page} is below the threshold "
-                        f"{config.thresholds.orientation_min_confidence:.2f}")
+                        f"{spec.thresholds.orientation_min_confidence:.2f}")
             if result.reasons:
                 return result
         else:
@@ -492,26 +1210,26 @@ class Workflow:
         else:
             self._skip(audit, Stage.CLASSIFICATION, document.doc_id)
             classification = ClassificationResult(
-                document_class=config.fixed_class or "unknown",
+                document_class=spec.fixed_class or "unknown",
                 confidence=1.0, rationale="classification stage disabled",
-                source="fixed" if config.fixed_class else "skipped")
+                source="fixed" if spec.fixed_class else "skipped")
         result.classification = classification
         label = classification.document_class
         result.document_class = label
         if label == "unknown":
-            if config.thresholds.review_unknown_class:
-                result.reasons.append("document did not match any configured class")
+            if spec.thresholds.review_unknown_class:
+                result.reasons.append("document did not match any declared document type")
             else:
                 result.status = "finalize"
             return result
-        if classification.confidence < config.thresholds.classification_min_confidence:
+        if classification.confidence < spec.thresholds.classification_min_confidence:
             result.reasons.append(
                 f"classification confidence {classification.confidence:.2f} is "
                 f"below the threshold "
-                f"{config.thresholds.classification_min_confidence:.2f}")
+                f"{spec.thresholds.classification_min_confidence:.2f}")
             return result
-        document_class = config.document_class(label)
-        assert document_class is not None
+        document_spec = spec.document_spec(label)
+        assert document_spec is not None
 
         if not stages.extraction:
             self._skip(audit, Stage.EXTRACTION, document.doc_id)
@@ -520,16 +1238,16 @@ class Workflow:
                     self._skip(audit, stage, document.doc_id)
             result.status = "finalize"
             return result
-        if not document_class.fields:
+        if not document_spec.fields:
             result.status = "finalize"
             return result
         try:
-            extractions = self._extract(document, document_class, audit, calls)
+            extractions = self._extract(document, document_spec, audit, calls)
         except (ProviderError, StructuredOutputError) as exc:
             result.reasons.append(f"extraction failed: {exc}")
             return result
 
-        for item in document_class.fields:
+        for item in document_spec.fields:
             entry = extractions[item.name]
             result.fields[item.name] = FieldResult(
                 name=item.name, value=entry["value"],
@@ -537,7 +1255,7 @@ class Workflow:
                 confidence=entry["confidence"])
 
         if stages.evidence_verification:
-            self._deterministic_problems(document, document_class,
+            self._deterministic_problems(document, document_spec,
                                          extractions, result)
             problems = sum(len(item.problems) for item in result.fields.values())
             self._audit(audit, Stage.EVIDENCE_VERIFICATION, document.doc_id,
@@ -551,22 +1269,22 @@ class Workflow:
         if stages.validation:
             try:
                 verdicts = self._validate_with_model(
-                    document, document_class, extractions, audit, calls)
+                    document, document_spec, extractions, audit, calls)
             except (ProviderError, StructuredOutputError) as exc:
                 result.reasons.append(f"validation failed: {exc}")
                 return result
         else:
             self._skip(audit, Stage.VALIDATION, document.doc_id)
 
-        for item in document_class.fields:
+        for item in document_spec.fields:
             field_result = result.fields[item.name]
             entry = extractions[item.name]
             if not _is_missing(entry["value"]) and \
-                    entry["confidence"] < config.thresholds.field_min_confidence:
+                    entry["confidence"] < spec.thresholds.field_min_confidence:
                 field_result.problems.append(
                     f"extraction confidence {entry['confidence']:.2f} for "
                     f"{item.name} is below the threshold "
-                    f"{config.thresholds.field_min_confidence:.2f}")
+                    f"{spec.thresholds.field_min_confidence:.2f}")
             verdict = verdicts.get(item.name)
             if verdict is not None:
                 field_result.validation = verdict
@@ -574,11 +1292,11 @@ class Workflow:
                     field_result.problems.append(
                         f"validator rejected {item.name}: {verdict.reason}")
                 elif not _is_missing(entry["value"]) and \
-                        verdict.confidence < config.thresholds.validation_min_confidence:
+                        verdict.confidence < spec.thresholds.validation_min_confidence:
                     field_result.problems.append(
                         f"validator confidence {verdict.confidence:.2f} for "
                         f"{item.name} is below the threshold "
-                        f"{config.thresholds.validation_min_confidence:.2f}")
+                        f"{spec.thresholds.validation_min_confidence:.2f}")
             if _is_missing(entry["value"]):
                 field_result.status = "missing" if item.required else "accepted"
             elif field_result.problems:
@@ -601,11 +1319,12 @@ class Workflow:
 
         Accepted extractions from every document enter conflict
         resolution together, so the same field stated differently by
-        two documents resolves by configured authority or escalates.
+        two documents resolves by declared authority or escalates.
         The result reports per-stage model call counts, so the cost
         of every enabled stage is visible and every disabled stage
         shows zero.
         """
+        self.validate()
         audit: list[AuditEntry] = []
         calls: dict[str, int] = {stage.value: 0 for stage in Stage}
         results = [self._process_document(document, audit, calls)
@@ -614,28 +1333,28 @@ class Workflow:
         resolved: dict[str, Any] = {}
         conflicts: list[str] = []
         batch_id = ",".join(doc.doc_id for doc in documents)
-        if self.config.stages.conflict_resolution:
+        if self._spec.stages.conflict_resolution:
             candidates: list[FieldCandidate] = []
             for result in results:
-                document_class = self.config.document_class(result.document_class)
-                if document_class is None:
+                document_spec = self._spec.document_spec(result.document_class)
+                if document_spec is None:
                     continue
-                authority = (document_class.authority
-                             if self.config.resolver.authority_policy == "class"
+                authority = (document_spec.authority
+                             if self._spec.resolver.authority_policy == "class"
                              else 1)
                 for item in result.fields.values():
                     if item.status != "accepted" or item.value is None:
                         continue
                     candidates.append(FieldCandidate(
                         field=item.name, value=item.value, doc_id=result.doc_id,
-                        document_class=document_class.name, authority=authority,
+                        document_class=document_spec.name, authority=authority,
                         quote=item.evidence.quote, page=item.evidence.page,
                         confidence=item.confidence))
             resolved, conflicts = self.resolver.resolve(candidates)
             self._audit(audit, Stage.CONFLICT_RESOLUTION, batch_id,
                         "conflict" if conflicts else "resolved",
                         provider="deterministic",
-                        model=self.config.resolver.mode,
+                        model=self._spec.resolver.mode,
                         input_hash=_hash_text(batch_id),
                         output_summary=f"{len(resolved)} fields, "
                                        f"{len(conflicts)} conflicts")
@@ -649,16 +1368,16 @@ class Workflow:
             reasons.append(
                 f"unresolved conflicts need human review: {', '.join(conflicts)}")
         return WorkflowResult(
-            workflow=self.config.name,
+            workflow=self._spec.name,
             status="finalize" if not reasons else "human_review",
             reasons=reasons,
             documents=results,
             resolved_fields=resolved,
             conflicts=conflicts,
             stages_enabled=[stage.value
-                            for stage in self.config.stages.enabled_stages()],
+                            for stage in self._spec.stages.enabled_stages()],
             stages_skipped=[stage.value
-                            for stage in self.config.stages.disabled_stages()],
+                            for stage in self._spec.stages.disabled_stages()],
             model_calls=calls,
             audit=audit,
         )

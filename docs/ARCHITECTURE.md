@@ -8,7 +8,7 @@ boundary is deterministic, validated, and audited.
 ## Pipeline
 
 ```text
-contracts in code, or config (TOML), validated into WorkflowConfig
+workflow configured step by step in code
                                   |
 document (pages of text)          v
   -> orientation      (toggle, decision or chat model)
@@ -20,27 +20,31 @@ document (pages of text)          v
   -> WorkflowResult   (finalize or human_review, with audit)
 ```
 
-Each stage is individually toggleable, in code or in config. A disabled stage
-makes zero model calls and is audited as skipped by config, so
-cost control and reliability control are the same switch, pulled
-deliberately. Stage dependencies are validated when the config
-loads, not discovered mid-batch.
+Each stage is individually toggleable through
+`workflow.set_stages(...)`. A
+disabled stage makes zero model calls and is audited as skipped,
+so cost control and reliability control are the same switch,
+pulled deliberately. Stage dependencies are validated at
+`workflow.validate()`, not discovered mid-batch.
 
 ## Where reliability is enforced
 
-**Construction boundary.** Contracts in code and the TOML file
-both become the same Pydantic models with
-unknown keys forbidden. Thresholds are range-checked, field types
-and patterns are checked, stage combinations that cannot work are
-rejected, and an enabled model stage with no model is an error.
-Nothing runs on a config that merely looks plausible.
+**Setup boundary.** The Python API is the only configuration
+surface, and it is step by step: models per stage, document
+classes, fields per class, stage toggles and options, then
+validate. The builder state converts into a private validated
+spec with unknown keys forbidden. Thresholds are range-checked,
+field types and patterns are checked, stage combinations that
+cannot work are rejected, and an enabled model stage with no
+model is an error naming the missing step. Nothing runs on a
+setup that merely looks plausible.
 
 **Generated extraction schemas.** For each document class, the
-configured fields generate a Pydantic model in which every field
+declared fields generate a Pydantic model in which every field
 is a nested evidence model: strictly typed value, verbatim quote,
 page, confidence. Strict scalar types mean a boolean cannot pose
 as an integer and a number cannot pose as a string. Dates must be
-dates, enum values must be in the configured set, patterns must
+dates, enum values must be in the declared set, patterns must
 match, extra keys are forbidden. Values are nullable even when
 required, so a model that cannot find a field says null and the
 deterministic layer routes to review, instead of the schema
@@ -66,7 +70,7 @@ Below it, the workflow abstains to human review with the reason
 recorded. Unknown document class does the same by default.
 
 **Conflict resolution.** Accepted extractions from a batch resolve
-together. Highest configured class authority wins, agreement
+together. Highest declared document type authority wins, agreement
 counts as corroboration, lower-ranked differing values are
 recorded as superseded, and equal-authority disagreement
 escalates with both contenders attached. Arrival order never
@@ -88,7 +92,8 @@ TypeScript service or decision API exposes. Orientation,
 classification, and validation accept either shape. Extraction
 requires chat, because fields and evidence do not fit a label.
 Providers are per stage, so a cheap classifier, a strong
-extractor, and an independent validator are three config blocks.
+extractor, and an independent validator are three `Model(...)`
+declarations.
 Built in providers are an OpenAI-compatible HTTP client, a
 decision HTTP client, and a scripted fake for offline work.
 Custom providers register by name.
@@ -104,13 +109,15 @@ caching can reuse the prefix across a batch.
   treated as text.
 - **A vector store or retrieval layer.** Documents are read whole
   per stage. Long-document retrieval is a plugin concern.
-- **Keyword authority.** Authority ranks come from config, per
-  document class. Keyword cues overfit the documents they were
+- **Keyword authority.** Authority ranks are declared per
+  document type. Keyword cues overfit the documents they were
   written for and cannot see negation; they are not the product.
-- **A reasoning resolver.** The config names are reserved and
-  fail loudly until the resolver exists and is measured.
-- **List fields.** Fields are single-valued in 0.1.0. Per-item
-  evidence for lists, such as multiple dependents, is next.
+- **A reasoning resolver.** The mode names are reserved in
+  `ResolverOptions` and fail loudly until the resolver exists and
+  is measured.
+- **Per-item list evidence.** List fields ship with one evidence
+  quote wrapping the whole list. Per-item evidence, such as one
+  quote per dependent, is next.
 
 ## Evaluation
 
@@ -118,6 +125,7 @@ The gold-set harness runs a workflow over labeled cases and
 reports classification accuracy, field accuracy, evidence
 verbatim rate, validation catch rate on planted errors, and
 escalation rate. The shipped example plants a wrong marriage year
-so the catch rate is measured, not assumed. Run the same dataset
-after every config or prompt change; a metric moving the wrong
-way is a regression.
+so the catch rate is measured, not assumed. `run_evals` takes
+the workflow object directly. Run the same dataset after every
+model or prompt change; a metric moving the wrong way is a
+regression.

@@ -3,7 +3,7 @@
 Accepted extractions from every document in a batch enter here as
 candidates. The rules are deterministic and auditable:
 
-- The highest authority rank wins. Authority comes from config:
+- The highest authority rank wins. Authority is declared per document type:
   the document class rank, or equal ranks under the manual policy.
 - If the top rank disagrees with itself, the field is a conflict
   and escalates. Arrival order never decides.

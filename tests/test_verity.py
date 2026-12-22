@@ -1,4 +1,4 @@
-"""Tests for the reliability platform: config, schemas, stages, toggles."""
+"""Tests for the reliability pipeline: setup, schemas, stages, toggles."""
 from __future__ import annotations
 
 import copy
@@ -8,15 +8,20 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]
+                       / "examples" / "dependent_verification"))
 
 from pydantic import ValidationError
 
 from verity import (
-    ConfigError,
+    Contract,
     DocumentInput,
+    DocumentType,
     FakeProvider,
+    Model,
+    Stages,
     Workflow,
-    WorkflowConfig,
+    WorkflowError,
     load_document,
     run_evals,
 )
@@ -25,150 +30,156 @@ from verity.providers import (
     OpenAICompatibleProvider,
     strict_json_schema,
 )
-from verity.config import ModelConfig
 from verity.resolver import DeterministicResolver, normalize
 from verity.results import FieldCandidate
 from verity.schemas import extraction_model
+from workflow import build_workflow
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "dependent_verification"
 
-BASE = {
-    "workflow": {"name": "test"},
-    "models": {
-        "classification": {"provider": "fake", "model": "fake-classifier", "rules": [
-            {"matches": ["You classify documents", "CERTIFICATE"],
-             "response": {"document_class": "certificate", "confidence": 0.95,
-                          "rationale": "certificate heading"}},
-        ]},
-        "extraction": {"provider": "fake", "model": "fake-extractor", "rules": [
-            {"matches": ["You extract structured fields", "CERTIFICATE"],
-             "response": {"fields": {
-                 "holder": {"value": "Maya Rao", "quote": "Holder: Maya Rao",
-                            "page": 1, "confidence": 0.97},
-                 "amount": {"value": 1200, "quote": "Amount: 1200",
-                            "page": 1, "confidence": 0.96},
-             }}},
-        ]},
-        "validation": {"provider": "fake", "model": "fake-validator", "rules": [
-            {"matches": ["You validate extracted fields"],
-             "response": {"results": [
-                 {"field": "holder", "supported": True, "confidence": 0.97,
-                  "reason": "quote names holder"},
-                 {"field": "amount", "supported": True, "confidence": 0.97,
-                  "reason": "quote gives amount"},
-             ]}},
-        ]},
-    },
-    "classes": [
-        {"name": "certificate", "description": "A certificate naming a holder.",
-         "authority": 2,
-         "fields": [
-             {"name": "holder", "type": "string", "description": "Holder name."},
-             {"name": "amount", "type": "integer", "description": "Amount."},
-         ]},
-        {"name": "other", "description": "Anything else.", "authority": 0},
-    ],
-}
+
+class Certificate(Contract):
+    holder: str
+    amount: int
+
+
+CLASSES = [
+    DocumentType("certificate", "A certificate naming a holder.",
+                 Certificate, authority=2),
+    DocumentType("other", "Anything else.", authority=0),
+]
+
+CLASSIFICATION_RULES = [
+    {"matches": ["You classify documents", "CERTIFICATE"],
+     "response": {"document_class": "certificate", "confidence": 0.95,
+                  "rationale": "certificate heading"}},
+]
+EXTRACTION_RULES = [
+    {"matches": ["You extract structured fields", "CERTIFICATE"],
+     "response": {"fields": {
+         "holder": {"value": "Maya Rao", "quote": "Holder: Maya Rao",
+                    "page": 1, "confidence": 0.97},
+         "amount": {"value": 1200, "quote": "Amount: 1200",
+                    "page": 1, "confidence": 0.96},
+     }}},
+]
+VALIDATION_RULES = [
+    {"matches": ["You validate extracted fields"],
+     "response": {"results": [
+         {"field": "holder", "supported": True, "confidence": 0.97,
+          "reason": "quote names holder"},
+         {"field": "amount", "supported": True, "confidence": 0.97,
+          "reason": "quote gives amount"},
+     ]}},
+]
 
 DOC = DocumentInput.from_text("CERTIFICATE\nHolder: Maya Rao\nAmount: 1200",
                               doc_id="cert1")
 
 
-def config_with(**changes) -> WorkflowConfig:
-    data = copy.deepcopy(BASE)
-    for key, value in changes.items():
-        data[key] = value
-    return WorkflowConfig.from_dict(data)
+def make_workflow(*, stages=None, thresholds=None, resolver_options=None,
+                  fixed_class="", classes=None, providers=None,
+                  classification="default", extraction="default",
+                  validation="default", orientation=None) -> Workflow:
+    """API construction with fake stage models. Pass False for a
+    stage model to leave that stage without one."""
+    def stage_model(value, rules):
+        if value == "default":
+            return Model("fake", rules=copy.deepcopy(rules))
+        return value or None
+
+    return Workflow(
+        name="test",
+        classes=classes if classes is not None else CLASSES,
+        classification=stage_model(classification, CLASSIFICATION_RULES),
+        extraction=stage_model(extraction, EXTRACTION_RULES),
+        validation=stage_model(validation, VALIDATION_RULES),
+        orientation=orientation,
+        stages=stages,
+        thresholds=thresholds,
+        resolver_options=resolver_options,
+        fixed_class=fixed_class,
+        providers=providers,
+    )
 
 
-class ConfigTests(unittest.TestCase):
-    def test_example_config_loads(self):
-        config = WorkflowConfig.from_toml(EXAMPLE / "workflow.toml")
-        self.assertEqual(config.name, "dependent_verification")
-        self.assertEqual(len(config.classes), 5)
-        self.assertFalse(config.stages.orientation)
-        self.assertTrue(config.stages.validation)
+class SetupTests(unittest.TestCase):
+    def test_example_workflow_builds(self):
+        workflow = build_workflow()
+        self.assertEqual(workflow._spec.name, "dependent_verification")
+        self.assertEqual(len(workflow._spec.classes), 5)
+        self.assertFalse(workflow._spec.stages.orientation)
+        self.assertTrue(workflow._spec.stages.validation)
 
-    def test_unknown_key_rejected_with_path(self):
-        data = copy.deepcopy(BASE)
-        data["thresholds"] = {"nonsense": 1}
-        with self.assertRaises(ConfigError) as ctx:
-            WorkflowConfig.from_dict(data)
-        self.assertIn("thresholds.nonsense", str(ctx.exception))
+    def test_unknown_threshold_key_rejected_with_path(self):
+        with self.assertRaises(WorkflowError) as ctx:
+            make_workflow(thresholds={"nonsense": 1})
+        self.assertIn("nonsense", str(ctx.exception))
 
     def test_threshold_out_of_range_rejected(self):
-        with self.assertRaises(ConfigError):
-            config_with(thresholds={"classification_min_confidence": 1.5})
+        with self.assertRaises(WorkflowError):
+            make_workflow(thresholds={"classification_min_confidence": 1.5})
 
     def test_extraction_without_classification_or_fixed_class_rejected(self):
-        with self.assertRaises(ConfigError) as ctx:
-            config_with(stages={"classification": False})
+        with self.assertRaises(WorkflowError) as ctx:
+            make_workflow(stages=Stages(classification=False))
         self.assertIn("fixed_class", str(ctx.exception))
 
     def test_validation_without_extraction_rejected(self):
-        with self.assertRaises(ConfigError):
-            config_with(stages={"extraction": False, "validation": True,
-                                "evidence_verification": False,
-                                "conflict_resolution": False})
+        with self.assertRaises(WorkflowError):
+            make_workflow(stages=Stages(
+                extraction=False, validation=True,
+                evidence_verification=False, conflict_resolution=False))
 
     def test_conflict_resolution_without_extraction_rejected(self):
-        with self.assertRaises(ConfigError):
-            config_with(stages={"extraction": False, "validation": False,
-                                "evidence_verification": False,
-                                "conflict_resolution": True})
+        with self.assertRaises(WorkflowError):
+            make_workflow(stages=Stages(
+                extraction=False, validation=False,
+                evidence_verification=False, conflict_resolution=True))
 
     def test_evidence_verification_without_extraction_rejected(self):
-        with self.assertRaises(ConfigError):
-            config_with(stages={"extraction": False, "validation": False,
-                                "evidence_verification": True,
-                                "conflict_resolution": False})
+        with self.assertRaises(WorkflowError):
+            make_workflow(stages=Stages(
+                extraction=False, validation=False,
+                evidence_verification=True, conflict_resolution=False))
 
     def test_enabled_stage_without_model_rejected(self):
-        data = copy.deepcopy(BASE)
-        del data["models"]["validation"]
-        with self.assertRaises(ConfigError) as ctx:
-            WorkflowConfig.from_dict(data)
+        with self.assertRaises(WorkflowError) as ctx:
+            make_workflow(validation=False)
         self.assertIn("validation", str(ctx.exception))
 
     def test_disabled_stage_needs_no_model(self):
-        data = copy.deepcopy(BASE)
-        del data["models"]["validation"]
-        data["stages"] = {"validation": False}
-        config = WorkflowConfig.from_dict(data)
-        self.assertFalse(config.stages.validation)
+        workflow = make_workflow(stages=Stages(validation=False),
+                                 validation=False)
+        self.assertFalse(workflow._spec.stages.validation)
+        self.assertNotIn("validation", workflow.providers)
 
     def test_decision_provider_cannot_extract(self):
-        data = copy.deepcopy(BASE)
-        data["models"]["extraction"] = {"provider": "decision_http",
-                                        "endpoint_url": "http://localhost:9/decide"}
-        with self.assertRaises(ConfigError):
-            WorkflowConfig.from_dict(data)
+        with self.assertRaises(WorkflowError):
+            make_workflow(extraction=Model(
+                provider="decision_http",
+                endpoint_url="http://localhost:9/decide"))
 
-    def test_enum_field_requires_values(self):
-        data = copy.deepcopy(BASE)
-        data["classes"][0]["fields"][0] = {"name": "holder", "type": "enum"}
-        with self.assertRaises(ConfigError):
-            WorkflowConfig.from_dict(data)
+    def test_duplicate_document_types_rejected(self):
+        with self.assertRaises(WorkflowError):
+            make_workflow(classes=CLASSES + [CLASSES[0]])
 
     def test_reserved_resolver_mode_fails_loudly(self):
-        with self.assertRaises(ConfigError):
-            config_with(resolver={"mode": "hybrid"})
+        with self.assertRaises(WorkflowError):
+            make_workflow(resolver_options={"mode": "hybrid"})
 
     def test_fixed_class_must_exist(self):
-        with self.assertRaises(ConfigError):
-            config_with(workflow={"name": "t", "fixed_class": "nope"})
+        with self.assertRaises(WorkflowError):
+            make_workflow(fixed_class="nope")
 
-    def test_config_round_trips(self):
-        config = config_with()
-        again = WorkflowConfig.from_dict(config.model_dump(mode="json"))
-        self.assertEqual(again.name, config.name)
-        self.assertEqual(len(again.classes), 2)
+    def test_classes_must_be_document_types(self):
+        with self.assertRaises(WorkflowError):
+            make_workflow(classes=[{"name": "certificate"}])
 
 
 class SchemaTests(unittest.TestCase):
     def setUp(self):
-        self.config = config_with()
-        self.model = extraction_model(self.config.classes[0])
+        self.model = extraction_model(make_workflow()._spec.classes[0])
 
     def test_valid_extraction_parses(self):
         parsed = self.model.model_validate({"fields": {
@@ -226,25 +237,28 @@ class SchemaTests(unittest.TestCase):
 
 class ToggleTests(unittest.TestCase):
     def test_disabled_orientation_and_validation_make_zero_calls(self):
-        config = config_with(stages={"orientation": False, "validation": False})
-        workflow = Workflow(config)
+        workflow = make_workflow(
+            stages=Stages(orientation=False, validation=False),
+            validation=False)
         result = workflow.run_one(DOC)
         self.assertEqual(result.status, "finalize")
         self.assertEqual(result.model_calls["orientation"], 0)
         self.assertEqual(result.model_calls["validation"], 0)
         self.assertIn("orientation", result.stages_skipped)
         self.assertIn("validation", result.stages_skipped)
-        skipped = [e for e in result.audit if e.decision == "skipped by config"]
-        self.assertEqual({e.stage for e in skipped}, {"orientation", "validation"})
+        skipped = [e for e in result.audit
+                   if e.decision == "skipped by stage toggle"]
+        self.assertEqual({e.stage for e in skipped},
+                         {"orientation", "validation"})
         for stage in ("classification", "extraction"):
             provider = workflow.providers[stage]
             self.assertEqual(provider.calls_for(stage), 1)
 
     def test_classification_disabled_with_fixed_class_still_extracts(self):
-        config = config_with(
-            workflow={"name": "test", "fixed_class": "certificate"},
-            stages={"classification": False})
-        workflow = Workflow(config)
+        workflow = make_workflow(
+            fixed_class="certificate",
+            stages=Stages(classification=False),
+            classification=False)
         self.assertNotIn("classification", workflow.providers)
         result = workflow.run_one(DOC)
         self.assertEqual(result.status, "finalize")
@@ -254,57 +268,57 @@ class ToggleTests(unittest.TestCase):
         self.assertEqual(result.model_calls["extraction"], 1)
 
     def test_extraction_disabled_classifies_only(self):
-        config = config_with(stages={"extraction": False, "validation": False,
-                                     "evidence_verification": False,
-                                     "conflict_resolution": False})
-        result = Workflow(config).run_one(DOC)
+        workflow = make_workflow(
+            stages=Stages(extraction=False, validation=False,
+                          evidence_verification=False,
+                          conflict_resolution=False),
+            extraction=False, validation=False)
+        result = workflow.run_one(DOC)
         self.assertEqual(result.status, "finalize")
         self.assertEqual(result.documents[0].fields, {})
         self.assertEqual(result.model_calls["extraction"], 0)
         self.assertEqual(result.model_calls["classification"], 1)
 
     def test_conflict_resolution_disabled_resolves_nothing(self):
-        config = config_with(stages={"conflict_resolution": False})
-        result = Workflow(config).run_one(DOC)
+        result = make_workflow(
+            stages=Stages(conflict_resolution=False)).run_one(DOC)
         self.assertEqual(result.status, "finalize")
         self.assertEqual(result.resolved_fields, {})
         self.assertIn("conflict_resolution", result.stages_skipped)
 
-    def test_evidence_verification_disabled_skips_verbatim(self):
-        data = copy.deepcopy(BASE)
-        data["stages"] = {"evidence_verification": False}
-        # Plant a quote that is not on the page.
-        data["models"]["extraction"]["rules"][0]["response"]["fields"]["holder"]["quote"] = \
+    def _fabricated_quote_workflow(self, stages=None):
+        rules = copy.deepcopy(EXTRACTION_RULES)
+        rules[0]["response"]["fields"]["holder"]["quote"] = \
             "Holder: Someone Else"
-        result = Workflow(WorkflowConfig.from_dict(data)).run_one(DOC)
+        return make_workflow(
+            stages=stages,
+            extraction=Model("fake", rules=rules))
+
+    def test_evidence_verification_disabled_skips_verbatim(self):
+        workflow = self._fabricated_quote_workflow(
+            stages=Stages(evidence_verification=False))
+        result = workflow.run_one(DOC)
         self.assertEqual(result.status, "finalize")
         field = result.documents[0].fields["holder"]
         self.assertIsNone(field.evidence.verbatim)
 
     def test_evidence_verification_catches_fabricated_quote(self):
-        data = copy.deepcopy(BASE)
-        data["models"]["extraction"]["rules"][0]["response"]["fields"]["holder"]["quote"] = \
-            "Holder: Someone Else"
-        result = Workflow(WorkflowConfig.from_dict(data)).run_one(DOC)
+        result = self._fabricated_quote_workflow().run_one(DOC)
         self.assertEqual(result.status, "human_review")
         self.assertFalse(result.documents[0].fields["holder"].evidence.verbatim)
 
 
 class OrientationTests(unittest.TestCase):
-    def _config(self, orientation_model):
-        data = copy.deepcopy(BASE)
-        data["stages"] = {"orientation": True}
-        data["models"]["orientation"] = orientation_model
-        return WorkflowConfig.from_dict(data)
+    def _workflow(self, orientation_model):
+        return make_workflow(stages=Stages(orientation=True),
+                             orientation=orientation_model)
 
     def test_orientation_via_decision_provider(self):
-        config = self._config({"provider": "fake", "model": "fake-orientation",
-                               "interface": "decision",
-                               "rules": [{"matches": ["orientation_detection"],
-                                          "response": {"label": "90",
-                                                       "confidence": 0.93,
-                                                       "reason": "sideways text"}}]})
-        workflow = Workflow(config)
+        workflow = self._workflow(Model(
+            "fake", interface="decision",
+            rules=[{"matches": ["orientation_detection"],
+                    "response": {"label": "90", "confidence": 0.93,
+                                 "reason": "sideways text"}}]))
         result = workflow.run_one(DOC)
         self.assertEqual(result.status, "finalize")
         decision = result.documents[0].orientation[0]
@@ -313,40 +327,38 @@ class OrientationTests(unittest.TestCase):
         self.assertEqual(result.model_calls["orientation"], 1)
 
     def test_orientation_via_chat_provider(self):
-        config = self._config({"provider": "fake", "model": "fake-orientation",
-                               "rules": [{"matches": ["detect page orientation"],
-                                          "response": {"pages": [
-                                              {"page": 1, "rotation": 180,
-                                               "confidence": 0.9,
-                                               "reason": "upside down"}]}}]})
-        result = Workflow(config).run_one(DOC)
+        workflow = self._workflow(Model(
+            "fake",
+            rules=[{"matches": ["detect page orientation"],
+                    "response": {"pages": [
+                        {"page": 1, "rotation": 180, "confidence": 0.9,
+                         "reason": "upside down"}]}}]))
+        result = workflow.run_one(DOC)
         decision = result.documents[0].orientation[0]
         self.assertEqual(decision.detected_rotation, 180)
         self.assertEqual(decision.correction, 180)
 
     def test_low_orientation_confidence_routes_to_review(self):
-        config = self._config({"provider": "fake", "model": "fake-orientation",
-                               "interface": "decision",
-                               "rules": [{"matches": ["orientation_detection"],
-                                          "response": {"label": "0",
-                                                       "confidence": 0.4}}]})
-        result = Workflow(config).run_one(DOC)
+        workflow = self._workflow(Model(
+            "fake", interface="decision",
+            rules=[{"matches": ["orientation_detection"],
+                    "response": {"label": "0", "confidence": 0.4}}]))
+        result = workflow.run_one(DOC)
         self.assertEqual(result.status, "human_review")
         self.assertEqual(result.model_calls["classification"], 0)
 
     def test_bad_orientation_label_routes_to_review(self):
-        config = self._config({"provider": "fake", "model": "fake-orientation",
-                               "interface": "decision",
-                               "rules": [{"matches": ["orientation_detection"],
-                                          "response": {"label": "45",
-                                                       "confidence": 0.9}}]})
-        result = Workflow(config).run_one(DOC)
+        workflow = self._workflow(Model(
+            "fake", interface="decision",
+            rules=[{"matches": ["orientation_detection"],
+                    "response": {"label": "45", "confidence": 0.9}}]))
+        result = workflow.run_one(DOC)
         self.assertEqual(result.status, "human_review")
 
 
 class WorkflowTests(unittest.TestCase):
     def test_full_pipeline_finalizes_and_resolves(self):
-        result = Workflow(config_with()).run_one(DOC)
+        result = make_workflow().run_one(DOC)
         self.assertEqual(result.status, "finalize")
         self.assertEqual(result.resolved_fields["holder"].value, "Maya Rao")
         self.assertEqual(result.model_calls["classification"], 1)
@@ -355,7 +367,6 @@ class WorkflowTests(unittest.TestCase):
         json.dumps(result.to_dict())  # serializable end to end
 
     def test_repair_retry_recovers_from_bad_output(self):
-        config = config_with()
         queue = [
             {"fields": {"holder": {"value": "Maya Rao", "quote": "Holder: Maya Rao",
                                    "page": 1, "confidence": 0.97},
@@ -366,7 +377,7 @@ class WorkflowTests(unittest.TestCase):
                         "amount": {"value": 1200, "quote": "Amount: 1200",
                                    "page": 1, "confidence": 0.96}}},
         ]
-        workflow = Workflow(config, providers={
+        workflow = make_workflow(providers={
             "extraction": FakeProvider(queue=queue)})
         result = workflow.run_one(DOC)
         self.assertEqual(result.status, "finalize")
@@ -376,36 +387,37 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("fields.amount.value", repair[0].decision)
 
     def test_unrepairable_output_routes_to_review_with_errors(self):
-        config = config_with()
         bad = {"fields": {"holder": {"value": 42, "quote": "q", "page": 1,
                                      "confidence": 0.9},
                           "amount": {"value": "x", "quote": "q", "page": 1,
                                      "confidence": 0.9}}}
-        workflow = Workflow(config, providers={
+        workflow = make_workflow(providers={
             "extraction": FakeProvider(queue=[bad, bad])})
         result = workflow.run_one(DOC)
         self.assertEqual(result.status, "human_review")
         self.assertIn("fields.holder.value", result.reasons[0])
 
     def test_validator_rejection_routes_to_review(self):
-        data = copy.deepcopy(BASE)
-        data["models"]["validation"]["rules"][0]["response"]["results"][0] = {
+        rules = copy.deepcopy(VALIDATION_RULES)
+        rules[0]["response"]["results"][0] = {
             "field": "holder", "supported": False, "confidence": 0.99,
             "reason": "quote is about someone else"}
-        result = Workflow(WorkflowConfig.from_dict(data)).run_one(DOC)
+        workflow = make_workflow(validation=Model("fake", rules=rules))
+        result = workflow.run_one(DOC)
         self.assertEqual(result.status, "human_review")
         self.assertEqual(result.documents[0].fields["holder"].status, "rejected")
 
     def test_missing_required_field_routes_to_review(self):
-        data = copy.deepcopy(BASE)
-        data["models"]["extraction"]["rules"][0]["response"]["fields"]["holder"] = {
+        rules = copy.deepcopy(EXTRACTION_RULES)
+        rules[0]["response"]["fields"]["holder"] = {
             "value": None, "quote": "", "page": None, "confidence": 0}
-        result = Workflow(WorkflowConfig.from_dict(data)).run_one(DOC)
+        workflow = make_workflow(extraction=Model("fake", rules=rules))
+        result = workflow.run_one(DOC)
         self.assertEqual(result.status, "human_review")
         self.assertEqual(result.documents[0].fields["holder"].status, "missing")
 
     def test_cross_field_date_rule(self):
-        workflow = Workflow.from_toml(str(EXAMPLE / "workflow.toml"))
+        workflow = build_workflow()
         doc = load_document(EXAMPLE / "data" / "passport.txt")
         result = workflow.run_one(doc)
         self.assertEqual(result.status, "finalize")
@@ -451,8 +463,8 @@ class ProviderTests(unittest.TestCase):
             return {"label": 90, "confidence": 0.88, "reason": "sideways"}
 
         provider = DecisionHttpProvider(
-            ModelConfig(provider="decision_http",
-                        endpoint_url="http://localhost:9/decide"),
+            Model(provider="decision_http",
+                  endpoint_url="http://localhost:9/decide"),
             transport=transport)
         result = provider.decide(
             {"stage": "orientation", "task": "orientation_detection",
@@ -462,8 +474,8 @@ class ProviderTests(unittest.TestCase):
 
     def test_decision_confidence_out_of_range_rejected(self):
         provider = DecisionHttpProvider(
-            ModelConfig(provider="decision_http",
-                        endpoint_url="http://localhost:9/decide"),
+            Model(provider="decision_http",
+                  endpoint_url="http://localhost:9/decide"),
             transport=lambda *a: {"label": "x", "confidence": 7})
         with self.assertRaises(Exception):
             provider.decide({}, stage="classification")
@@ -479,8 +491,7 @@ class ProviderTests(unittest.TestCase):
                                         "\"confidence\": 0.9, \"rationale\": \"ok\"}"}}]}
 
         provider = OpenAICompatibleProvider(
-            ModelConfig(provider="openai_compatible", model="gpt-4o"),
-            transport=transport)
+            Model("gpt-4o", temperature=None, api_key_env=""), transport=transport)
         from verity import Message
         response = provider.complete(
             [Message(role="user", content="hi")],
@@ -488,9 +499,9 @@ class ProviderTests(unittest.TestCase):
         self.assertIn("certificate", response.text)
         self.assertEqual(seen["body"]["response_format"]["type"], "json_schema")
         self.assertTrue(seen["url"].endswith("/chat/completions"))
-        # No temperature in config means none on the wire. Some
+        # No temperature declared means none on the wire. Some
         # endpoints reject a temperature below their default, so
-        # leaving the key out of the config must leave it out here.
+        # leaving it out of Model(...) must leave it out here.
         self.assertNotIn("temperature", seen["body"])
 
     def test_explicit_temperature_is_sent(self):
@@ -501,9 +512,7 @@ class ProviderTests(unittest.TestCase):
             return {"choices": [{"message": {"content": "{}"}}]}
 
         provider = OpenAICompatibleProvider(
-            ModelConfig(provider="openai_compatible", model="gpt-4o",
-                        temperature=0.0),
-            transport=transport)
+            Model("gpt-4o", temperature=0.0, api_key_env=""), transport=transport)
         from verity import Message
         provider.complete([Message(role="user", content="hi")],
                           stage="classification")
@@ -543,7 +552,7 @@ class ProviderTests(unittest.TestCase):
 
 class ExampleTests(unittest.TestCase):
     def test_demo_batch_and_eval(self):
-        workflow = Workflow.from_toml(str(EXAMPLE / "workflow.toml"))
+        workflow = build_workflow()
         names = ["birth_certificate", "marriage_certificate", "tax_form",
                  "passport", "utility_bill"]
         documents = [load_document(EXAMPLE / "data" / f"{name}.txt")

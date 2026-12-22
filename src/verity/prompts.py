@@ -1,12 +1,12 @@
-"""Prompt generation from config.
+"""Prompt generation from the declared workflow.
 
 Prompts put the stable part first: instructions, class
 descriptions, and field definitions, with the document last. A
 provider with prompt caching can reuse the stable prefix across
 documents in the same workflow.
 
-Every extraction field carries evidence by construction. The user
-configures fields; the generated schema requires a value, a
+Every extraction field carries evidence by construction. The contract
+declares fields; the generated schema requires a value, a
 verbatim quote, a page, and a confidence for each one, and the
 prompt says so in plain words.
 """
@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 from typing import Any, Mapping
 
-from .config import DocumentClass, WorkflowConfig
+from ._spec import _DocumentSpec, _WorkflowSpec
 from .documents import DocumentInput
 from .providers import Message
 
@@ -37,11 +37,11 @@ def orientation_messages(document: DocumentInput) -> list[Message]:
             Message(role="user", content=user)]
 
 
-def classification_messages(config: WorkflowConfig,
+def classification_messages(spec: _WorkflowSpec,
                             document: DocumentInput) -> list[Message]:
     catalog = "\n".join(
         f"- {item.name}: {item.description or 'no description given'}"
-        for item in config.classes)
+        for item in spec.classes)
     system = (
         "You classify documents for a document intelligence workflow. "
         "Choose exactly one document class from the catalog, or "
@@ -67,10 +67,10 @@ def _type_label(item: Any) -> str:
     return f"list of {item.item_type}"
 
 
-def extraction_messages(document_class: DocumentClass,
+def extraction_messages(document_spec: _DocumentSpec,
                         document: DocumentInput) -> list[Message]:
     field_lines = []
-    for item in document_class.fields:
+    for item in document_spec.fields:
         required = "required" if item.required else "optional"
         line = f"- {item.name} ({_type_label(item)}, {required}): {item.description}"
         if item.values:
@@ -84,8 +84,8 @@ def extraction_messages(document_class: DocumentClass,
                      "in the list.")
         field_lines.append(line)
     system = (
-        f"You extract structured fields from a {document_class.name} document. "
-        f"{document_class.description}\n\n"
+        f"You extract structured fields from a {document_spec.name} document. "
+        f"{document_spec.description}\n\n"
         "Fields to extract:\n" + "\n".join(field_lines) + "\n\n"
         "For every field, return the value and its evidence: a verbatim "
         "quote copied character for character from the document, the page "
@@ -100,10 +100,10 @@ def extraction_messages(document_class: DocumentClass,
             Message(role="user", content=user)]
 
 
-def validation_messages(document_class: DocumentClass,
+def validation_messages(document_spec: _DocumentSpec,
                         extractions: Mapping[str, Mapping[str, Any]]) -> list[Message]:
     items = []
-    for item in document_class.fields:
+    for item in document_spec.fields:
         entry = extractions.get(item.name, {})
         items.append({
             "field": item.name,

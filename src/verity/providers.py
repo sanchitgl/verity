@@ -9,7 +9,7 @@ needs a chat provider. A provider may implement both.
 
 Built in providers use only the standard library plus Pydantic.
 The OpenAI-compatible provider speaks the chat completions API, so
-the same config shape reaches OpenAI, a compatible gateway, or a
+the same Model(...) declaration reaches OpenAI, a compatible gateway, or a
 local server such as Ollama or vLLM by changing ``base_url`` and
 ``model``. The fake provider runs scripted responses offline and
 records every call by stage, which is how the tests prove a
@@ -26,7 +26,7 @@ from typing import Any, Callable, Mapping, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .config import ConfigError, ModelConfig, custom_provider_factory
+from ._spec import WorkflowError, _ModelSpec, custom_provider_factory
 
 
 class ProviderError(RuntimeError):
@@ -103,14 +103,14 @@ def _urllib_transport(url: str, headers: Mapping[str, str], body: bytes,
     return parsed
 
 
-def _api_key(config: ModelConfig) -> str:
-    if not config.api_key_env:
+def _api_key(spec: _ModelSpec) -> str:
+    if not spec.api_key_env:
         return ""
-    key = os.environ.get(config.api_key_env, "")
+    key = os.environ.get(spec.api_key_env, "")
     if not key:
-        raise ConfigError(
-            f"environment variable {config.api_key_env} named by api_key_env "
-            "is not set; export the key there instead of putting it in the config")
+        raise WorkflowError(
+            f"environment variable {spec.api_key_env} named by api_key_env "
+            "is not set; export the key there instead of putting it in code")
     return key
 
 
@@ -175,38 +175,38 @@ def strict_json_schema(schema: Mapping[str, Any]) -> dict[str, Any]:
 class OpenAICompatibleProvider:
     """Chat completions over HTTP, standard library only."""
 
-    def __init__(self, config: ModelConfig, transport: Transport | None = None):
-        self.config = config
+    def __init__(self, spec: _ModelSpec, transport: Transport | None = None):
+        self._spec = spec
         self.transport = transport or _urllib_transport
 
     def complete(self, messages: list[Message],
                  response_schema: Mapping[str, Any] | None = None,
                  stage: str = "") -> ProviderResponse:
-        config = self.config
+        spec = self._spec
         body: dict[str, Any] = {
-            "model": config.model,
+            "model": spec.model,
             "messages": [message.model_dump() for message in messages],
         }
-        if config.temperature is not None:
-            body["temperature"] = config.temperature
+        if spec.temperature is not None:
+            body["temperature"] = spec.temperature
         if response_schema is not None:
-            if config.structured_output == "json_schema":
+            if spec.structured_output == "json_schema":
                 body["response_format"] = {
                     "type": "json_schema",
                     "json_schema": {"name": f"{stage or 'result'}_result",
                                     "schema": strict_json_schema(response_schema),
                                     "strict": True},
                 }
-            elif config.structured_output == "json_object":
+            elif spec.structured_output == "json_object":
                 body["response_format"] = {"type": "json_object"}
         headers = {"Content-Type": "application/json"}
-        key = _api_key(config)
+        key = _api_key(spec)
         if key:
             headers["Authorization"] = f"Bearer {key}"
-        url = config.base_url.rstrip("/") + "/chat/completions"
+        url = spec.base_url.rstrip("/") + "/chat/completions"
         started = time.perf_counter()
         parsed = self.transport(url, headers, json.dumps(body).encode("utf-8"),
-                                config.timeout_seconds)
+                                spec.timeout_seconds)
         latency = (time.perf_counter() - started) * 1000
         try:
             content = parsed["choices"][0]["message"]["content"]
@@ -218,7 +218,7 @@ class OpenAICompatibleProvider:
                               if isinstance(part, Mapping))
         return ProviderResponse(
             text=str(content),
-            model=str(parsed.get("model", config.model)),
+            model=str(parsed.get("model", spec.model)),
             provider="openai_compatible",
             latency_ms=latency,
             usage=parsed.get("usage", {}) if isinstance(parsed.get("usage"), Mapping) else {},
@@ -234,20 +234,20 @@ class DecisionHttpProvider:
     a rotation label such as ``"90"`` for orientation calls.
     """
 
-    def __init__(self, config: ModelConfig, transport: Transport | None = None):
-        self.config = config
+    def __init__(self, spec: _ModelSpec, transport: Transport | None = None):
+        self._spec = spec
         self.transport = transport or _urllib_transport
 
     def decide(self, payload: Mapping[str, Any], stage: str = "") -> DecisionResult:
-        config = self.config
+        spec = self._spec
         headers = {"Content-Type": "application/json"}
-        key = _api_key(config)
+        key = _api_key(spec)
         if key:
             headers["Authorization"] = f"Bearer {key}"
         started = time.perf_counter()
-        parsed = self.transport(config.endpoint_url, headers,
+        parsed = self.transport(spec.endpoint_url, headers,
                                 json.dumps(dict(payload)).encode("utf-8"),
-                                config.timeout_seconds)
+                                spec.timeout_seconds)
         latency = (time.perf_counter() - started) * 1000
         label = parsed.get("label", parsed.get("decision", ""))
         if isinstance(label, (int, float)) and not isinstance(label, bool):
@@ -267,7 +267,7 @@ class DecisionHttpProvider:
             confidence=float(confidence),
             supported=bool(supported) if isinstance(supported, bool) else None,
             reason=str(parsed.get("reason", "")),
-            model=config.model or config.endpoint_url,
+            model=spec.model or spec.endpoint_url,
             provider="decision_http",
             latency_ms=latency,
             raw=dict(parsed),
@@ -277,16 +277,16 @@ class DecisionHttpProvider:
 class FakeProvider:
     """Scripted responses for offline demos, tests, and evals.
 
-    Rules from the config are tried in order; a rule fires when all
+    Scripted rules are tried in order; a rule fires when all
     of its match strings appear in the prompt or payload. A queue of
     one-shot responses can be supplied in code for repair tests.
     Every call is recorded on ``calls`` with its stage, so tests can
     assert that a disabled stage was never called.
     """
 
-    def __init__(self, config: ModelConfig | None = None,
+    def __init__(self, spec: _ModelSpec | None = None,
                  queue: list[Any] | None = None):
-        self.config = config or ModelConfig(provider="fake", model="fake")
+        self._spec = spec or _ModelSpec(provider="fake", model="fake")
         self.queue = list(queue or [])
         self.calls: list[dict[str, Any]] = []
 
@@ -296,7 +296,7 @@ class FakeProvider:
     def _next(self, haystack: str) -> Any:
         if self.queue:
             return self.queue.pop(0)
-        for rule in self.config.rules:
+        for rule in self._spec.rules:
             if all(match in haystack for match in rule.matches):
                 return rule.response
         raise ProviderError(
@@ -311,7 +311,7 @@ class FakeProvider:
                            "messages": [m.model_dump() for m in messages]})
         response = self._next(haystack)
         text = response if isinstance(response, str) else json.dumps(response)
-        return ProviderResponse(text=text, model=self.config.model or "fake",
+        return ProviderResponse(text=text, model=self._spec.model or "fake",
                                 provider="fake", latency_ms=0.0)
 
     def decide(self, payload: Mapping[str, Any], stage: str = "") -> DecisionResult:
@@ -330,19 +330,19 @@ class FakeProvider:
             supported=response.get("supported")
             if isinstance(response.get("supported"), bool) else None,
             reason=str(response.get("reason", "")),
-            model=self.config.model or "fake",
+            model=self._spec.model or "fake",
             provider="fake",
             raw=dict(response),
         )
 
 
-def build_provider(config: ModelConfig) -> Any:
-    """Instantiate the provider a ModelConfig names."""
-    factory = custom_provider_factory(config.provider)
+def build_provider(spec: _ModelSpec) -> Any:
+    """Instantiate the provider a stage model spec names."""
+    factory = custom_provider_factory(spec.provider)
     if factory is not None:
-        return factory(config)
-    if config.provider == "openai_compatible":
-        return OpenAICompatibleProvider(config)
-    if config.provider == "decision_http":
-        return DecisionHttpProvider(config)
-    return FakeProvider(config)
+        return factory(spec)
+    if spec.provider == "openai_compatible":
+        return OpenAICompatibleProvider(spec)
+    if spec.provider == "decision_http":
+        return DecisionHttpProvider(spec)
+    return FakeProvider(spec)

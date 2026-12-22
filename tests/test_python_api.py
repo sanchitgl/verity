@@ -13,17 +13,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from pydantic import Field
 
 from verity import (
-    ConfigError,
+    WorkflowError,
     Contract,
     DocumentInput,
     DocumentType,
     Model,
     Stages,
     Workflow,
-    WorkflowConfig,
 )
 from verity.api import contract_fields
-from verity.config import ModelConfig
 from verity.resolver import normalize
 
 
@@ -162,14 +160,18 @@ class ModelShorthandTests(unittest.TestCase):
         self.assertEqual(model.base_url, "https://gateway.example.com/v1")
 
     def test_unknown_shorthand_raises(self):
-        with self.assertRaises(ConfigError):
+        with self.assertRaises(WorkflowError):
             Model("some-random-model")
 
-    def test_model_config_accepted_directly(self):
-        config = ModelConfig(provider="fake", model="fake")
-        workflow = api_workflow(classification=config)
+    def test_model_object_accepted_for_stage(self):
+        workflow = api_workflow(classification=Model("fake"))
         self.assertEqual(
-            workflow.config.models["classification"].provider, "fake")
+            workflow._spec.models["classification"].provider, "fake")
+
+    def test_shorthand_string_accepted_for_stage(self):
+        workflow = api_workflow(classification="ollama/llama3.2:1b")
+        self.assertEqual(
+            workflow._spec.models["classification"].model, "llama3.2:1b")
 
 
 class ContractConversionTests(unittest.TestCase):
@@ -203,14 +205,14 @@ class ContractConversionTests(unittest.TestCase):
         class Invoice(Contract):
             total: float = Field(ge=0)
 
-        with self.assertRaises(ConfigError):
+        with self.assertRaises(WorkflowError):
             contract_fields(Invoice)
 
     def test_unsupported_type_rejected(self):
         class Odd(Contract):
             payload: dict
 
-        with self.assertRaises(ConfigError):
+        with self.assertRaises(WorkflowError):
             contract_fields(Odd)
 
 
@@ -227,33 +229,31 @@ class WorkflowApiTests(unittest.TestCase):
             extraction=Model("gpt-4o"),
             validation=Model("claude-sonnet-4-5"),
             stages=Stages(orientation=False))
-        self.assertEqual(workflow.config.name, "dependent_verification")
+        self.assertEqual(workflow._spec.name, "dependent_verification")
         self.assertEqual(
-            workflow.config.models["classification"].model, "llama3.2:1b")
+            workflow._spec.models["classification"].model, "llama3.2:1b")
         self.assertEqual(
-            workflow.config.models["extraction"].api_key_env,
+            workflow._spec.models["extraction"].api_key_env,
             "OPENAI_API_KEY")
         self.assertIsNone(
-            workflow.config.models["validation"].temperature)
-        self.assertFalse(workflow.config.stages.orientation)
+            workflow._spec.models["validation"].temperature)
+        self.assertFalse(workflow._spec.stages.orientation)
         field_names = [item.name
-                       for item in workflow.config.classes[0].fields]
+                       for item in workflow._spec.classes[0].fields]
         self.assertEqual(field_names,
                          ["spouse_one", "spouse_two", "marriage_date"])
 
-    def test_api_and_config_paths_agree(self):
-        workflow = api_workflow()
-        again = WorkflowConfig.from_dict(
-            workflow.config.model_dump(mode="json"))
-        self.assertEqual(again.model_dump(mode="json"),
-                         workflow.config.model_dump(mode="json"))
-        # The config object path still constructs the same workflow.
-        self.assertEqual(Workflow(again).config.name,
-                         workflow.config.name)
+    def test_no_config_file_surface(self):
+        self.assertFalse(hasattr(Workflow, "from_toml"))
+        import verity
+        for name in ("WorkflowConfig", "ModelConfig", "FieldConfig",
+                     "DocumentClass", "StageConfig", "ConfigError"):
+            self.assertNotIn(name, verity.__all__)
+            self.assertFalse(hasattr(verity, name))
 
-    def test_config_and_kwargs_together_rejected(self):
-        with self.assertRaises(ConfigError):
-            Workflow(api_workflow().config, classes=[])
+    def test_positional_config_rejected(self):
+        with self.assertRaises(TypeError):
+            Workflow(api_workflow()._spec)
 
     def test_end_to_end_fake_run_finalizes_with_evidence(self):
         result = api_workflow().run([TAX_DOC])
@@ -298,7 +298,7 @@ class WorkflowApiTests(unittest.TestCase):
         self.assertEqual(result.status, "finalize")
         self.assertEqual(result.model_calls["classification"], 0)
         self.assertEqual(
-            workflow.config.thresholds.classification_min_confidence, 0.5)
+            workflow._spec.thresholds.classification_min_confidence, 0.5)
 
 
 class ListFieldPipelineTests(unittest.TestCase):
@@ -321,6 +321,220 @@ class ListFieldPipelineTests(unittest.TestCase):
                          ((("age", 6), ("name", "maya rao")),))
         self.assertEqual(normalize(["A", "b"]), ("a", "b"))
 
+
+
+
+def builder_workflow() -> Workflow:
+    classification, extraction, validation = fake_rules()
+    workflow = Workflow("dependent_verification")
+    # Step 1: models, one per stage, each set separately.
+    workflow.set_model("classification", classification)
+    workflow.set_model("extraction", extraction)
+    workflow.set_model("validation", validation)
+    # Step 2: classification document classes, one at a time.
+    workflow.add_document_class(
+        "tax_form", description="A tax return summary.", authority=2)
+    workflow.add_document_class(
+        "other", description="Anything else.", authority=0)
+    # Step 3: extraction fields per document class.
+    workflow.add_fields("tax_form", TaxForm)
+    # Step 4: stages and options.
+    workflow.set_stages(orientation=False)
+    return workflow
+
+
+class BuilderTests(unittest.TestCase):
+    def test_builder_end_to_end_fake_run(self):
+        workflow = builder_workflow()
+        self.assertFalse(workflow.is_ready)
+        self.assertIs(workflow.validate(), workflow)
+        self.assertTrue(workflow.is_ready)
+        result = workflow.run([TAX_DOC])
+        self.assertEqual(result.status, "finalize")
+        self.assertEqual(result.documents[0].document_class, "tax_form")
+        self.assertTrue(
+            result.documents[0].fields["dependents"].evidence.verbatim)
+        self.assertEqual(result.model_calls["orientation"], 0)
+
+    def test_inspectable_state_and_repr(self):
+        workflow = builder_workflow()
+        self.assertEqual(sorted(workflow.models),
+                         ["classification", "extraction", "validation"])
+        classes = workflow.document_classes
+        self.assertEqual([item.name for item in classes],
+                         ["tax_form", "other"])
+        self.assertIn("taxpayer_name", classes[0].field_names)
+        self.assertEqual(classes[1].field_names, [])
+        self.assertFalse(workflow.stages.orientation)
+        self.assertIn("Step 1 models:", workflow.summary())
+        self.assertIn("Step 5 validated: not yet", workflow.summary())
+        self.assertIn("ready=False", repr(workflow))
+        workflow.validate()
+        self.assertIn("ready=True", repr(workflow))
+
+    def test_chaining_and_set_models_and_default(self):
+        classification, extraction, validation = fake_rules()
+        workflow = Workflow("chained")
+        returned = (workflow
+                    .set_models(classification=classification,
+                                extraction=extraction)
+                    .set_default_model(validation)
+                    .add_document_class("tax_form",
+                                        description="A tax form.",
+                                        authority=2)
+                    .add_fields("tax_form", TaxForm)
+                    .set_stages(orientation=False))
+        self.assertIs(returned, workflow)
+        self.assertIn("default", workflow.models)
+        result = workflow.run([TAX_DOC])
+        self.assertEqual(result.status, "finalize")
+        self.assertEqual(result.model_calls["validation"], 1)
+
+    def test_inline_fields_with_metadata(self):
+        workflow = Workflow("inline")
+        classification, extraction, validation = fake_rules()
+        workflow.set_models(classification=classification,
+                            extraction=extraction,
+                            validation=validation)
+        workflow.add_document_class("tax_form", description="A tax form.",
+                                    authority=2)
+        workflow.add_fields(
+            "tax_form",
+            taxpayer_name=(str, Field(description="The taxpayer full name.")),
+            tax_year=int,
+            filing_status=FilingStatus,
+            dependents=list[Dependent],
+            aliases=list[str],
+            preparer=Optional[str],
+            reference=(str, Field(pattern=r"^TF-\d+$",
+                                  description="Tax form reference code.")))
+        workflow.set_stages(orientation=False)
+        result = workflow.run([TAX_DOC])
+        self.assertEqual(result.status, "finalize")
+        fields = {item.name: item
+                  for item in workflow.document_classes[0].fields}
+        self.assertTrue(fields["taxpayer_name"].required)
+        self.assertFalse(fields["preparer"].required)
+        self.assertEqual(fields["dependents"].type, "list")
+
+    def test_add_field_singular_and_add_rule(self):
+        workflow = Workflow("singular")
+        workflow.add_document_class("passport", description="A passport.",
+                                    authority=3)
+        workflow.add_field("passport", "date_of_birth", date,
+                           description="The holder date of birth.")
+        workflow.add_field("passport", "expiry_date", date)
+        workflow.add_rule("passport", "date_of_birth", "expiry_date")
+        setup = workflow.document_classes[0]
+        self.assertEqual(setup.field_names,
+                         ["date_of_birth", "expiry_date"])
+        self.assertEqual(setup.rules[0].field, "date_of_birth")
+        self.assertEqual(setup.rules[0].other, "expiry_date")
+
+    def test_threshold_aliases_and_evidence(self):
+        workflow = builder_workflow()
+        workflow.set_thresholds(classification=0.7, extraction=0.6,
+                                validation=0.8, orientation=0.5)
+        self.assertEqual(
+            workflow.thresholds.classification_min_confidence, 0.7)
+        self.assertEqual(workflow.thresholds.field_min_confidence, 0.6)
+        self.assertEqual(
+            workflow.thresholds.validation_min_confidence, 0.8)
+        workflow.set_evidence(require_verbatim=False)
+        self.assertFalse(workflow.evidence.require_verbatim)
+        with self.assertRaises(WorkflowError) as ctx:
+            workflow.set_thresholds(nonsense=0.5)
+        self.assertIn("Step 4", str(ctx.exception))
+        self.assertIn("classification", str(ctx.exception))
+
+    def test_setup_change_after_validate_marks_not_ready(self):
+        workflow = builder_workflow().validate()
+        self.assertTrue(workflow.is_ready)
+        workflow.set_stages(validation=False)
+        self.assertFalse(workflow.is_ready)
+        result = workflow.run([TAX_DOC])
+        self.assertEqual(result.model_calls["validation"], 0)
+        self.assertIn("validation", result.stages_skipped)
+
+    def test_run_before_models_set_names_step_one(self):
+        workflow = Workflow("empty")
+        with self.assertRaises(WorkflowError) as ctx:
+            workflow.run([TAX_DOC])
+        message = str(ctx.exception)
+        self.assertIn("Step 1 incomplete: no model set for extraction",
+                      message)
+        self.assertIn("workflow.set_model('extraction', Model(...))",
+                      message)
+        self.assertIn("Step 2 incomplete", message)
+
+    def test_unknown_stage_in_set_model_lists_valid_stages(self):
+        workflow = Workflow("x")
+        with self.assertRaises(WorkflowError) as ctx:
+            workflow.set_model("evidence_verification", Model("fake"))
+        message = str(ctx.exception)
+        self.assertIn("Step 1", message)
+        self.assertIn("classification", message)
+        self.assertIn("deterministic", message)
+        with self.assertRaises(WorkflowError):
+            workflow.set_stages(nonsense=True)
+
+    def test_fields_for_unknown_class_names_step_two(self):
+        workflow = Workflow("x")
+        with self.assertRaises(WorkflowError) as ctx:
+            workflow.add_fields("tax_form", TaxForm)
+        message = str(ctx.exception)
+        self.assertIn("Step 3", message)
+        self.assertIn("add_document_class('tax_form'", message)
+
+    def test_duplicate_class_and_duplicate_fields(self):
+        workflow = builder_workflow()
+        with self.assertRaises(WorkflowError) as ctx:
+            workflow.add_document_class("tax_form", description="Again.")
+        self.assertIn("Step 2", str(ctx.exception))
+        self.assertIn("already added", str(ctx.exception))
+        with self.assertRaises(WorkflowError) as ctx:
+            workflow.add_fields("tax_form", taxpayer_name=str)
+        self.assertIn("Step 3", str(ctx.exception))
+        self.assertIn("already added", str(ctx.exception))
+
+    def test_extraction_enabled_with_no_fields_names_step_three(self):
+        classification, extraction, validation = fake_rules()
+        workflow = Workflow("nofields")
+        workflow.set_models(classification=classification,
+                            extraction=extraction,
+                            validation=validation)
+        workflow.add_document_class("tax_form", description="A tax form.")
+        with self.assertRaises(WorkflowError) as ctx:
+            workflow.validate()
+        self.assertIn("Step 3 incomplete", str(ctx.exception))
+        self.assertIn("add_fields", str(ctx.exception))
+
+    def test_stage_dependency_errors_name_step_four(self):
+        workflow = builder_workflow()
+        workflow.set_stages(classification=False)
+        with self.assertRaises(WorkflowError) as ctx:
+            workflow.validate()
+        self.assertIn("Step 4", str(ctx.exception))
+        self.assertIn("set_fixed_class", str(ctx.exception))
+        workflow.set_fixed_class("tax_form")
+        workflow.validate()
+        self.assertTrue(workflow.is_ready)
+
+    def test_fixed_class_builder_flow_zero_classification_calls(self):
+        classification, extraction, validation = fake_rules()
+        workflow = Workflow("fixed")
+        workflow.set_model("extraction", extraction)
+        workflow.set_model("validation", validation)
+        workflow.add_document_class("tax_form", description="A tax form.",
+                                    authority=2)
+        workflow.add_fields("tax_form", TaxForm)
+        workflow.set_stages(classification=False)
+        workflow.set_fixed_class("tax_form")
+        workflow.set_thresholds(classification=0.5)
+        result = workflow.run([TAX_DOC])
+        self.assertEqual(result.status, "finalize")
+        self.assertEqual(result.model_calls["classification"], 0)
+        self.assertNotIn("classification", workflow.providers)
 
 if __name__ == "__main__":
     unittest.main()

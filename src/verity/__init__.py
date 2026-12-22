@@ -1,30 +1,25 @@
 """Verity: reliability-first document intelligence.
 
-Code first: declare extraction fields as a Contract class, bind
-contracts to document types, pick a model per stage, toggle each
-workflow stage, and get classified, extracted, evidence verified,
-validated, conflict resolved JSON back, with human review routing
-for anything uncertain. A TOML config file is the deployment
-layer over the same validated workflow. Every stage input and
-output is a Pydantic model. See docs/PYTHON_API.md and
-docs/CONFIGURATION.md.
+Configuration is step by step in code: set a model for each
+stage, add document classes for classification, add extraction
+fields to each class, set stage toggles and options, then
+validate and run. In return you get classified, extracted,
+evidence verified, validated, conflict resolved JSON, with human
+review routing for anything uncertain. Every stage input and
+output is a Pydantic model. See docs/PYTHON_API.md.
 """
-from .api import Contract, DocumentClassSpec, DocumentType, Model, Stages
-from .config import (
-    ConfigError,
+from ._spec import (
     CrossFieldRule,
-    DocumentClass,
-    EvidenceConfig,
+    EvidenceOptions,
     FakeRule,
-    FieldConfig,
-    ModelConfig,
-    ResolverConfig,
+    ResolverOptions,
     Stage,
-    StageConfig,
-    ThresholdConfig,
-    WorkflowConfig,
+    Thresholds,
+    WorkflowError,
     register_provider,
 )
+from .api import (Contract, DocumentClassSetup, DocumentType,
+                  FieldSetup, Model, Stages)
 from .documents import DocumentInput, Page, Parser, TextFileParser, load_document
 from .evaluation import EvalReport, run_evals
 from .providers import (
@@ -55,30 +50,27 @@ __version__ = "0.1.0"
 
 __all__ = [
     "AuditEntry",
-    "Contract",
     "ChatProvider",
     "ClassificationResult",
-    "ConfigError",
     "ConflictResolver",
+    "Contract",
     "CrossFieldRule",
     "DecisionHttpProvider",
     "DecisionProvider",
     "DecisionResult",
     "DeterministicResolver",
-    "DocumentClass",
-    "DocumentClassSpec",
-    "DocumentType",
+    "DocumentClassSetup",
     "DocumentInput",
     "DocumentResult",
+    "DocumentType",
     "EvalReport",
-    "EvidenceConfig",
+    "FieldSetup",
+    "EvidenceOptions",
     "FakeProvider",
     "FakeRule",
-    "FieldConfig",
     "FieldResult",
     "Message",
     "Model",
-    "ModelConfig",
     "OpenAICompatibleProvider",
     "OrientationDecision",
     "Page",
@@ -86,14 +78,13 @@ __all__ = [
     "ProviderError",
     "ProviderResponse",
     "ResolvedField",
-    "ResolverConfig",
+    "ResolverOptions",
     "Stage",
     "Stages",
-    "StageConfig",
     "TextFileParser",
-    "ThresholdConfig",
+    "Thresholds",
     "Workflow",
-    "WorkflowConfig",
+    "WorkflowError",
     "WorkflowResult",
     "__version__",
     "build_provider",

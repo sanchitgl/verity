@@ -1,4 +1,4 @@
-"""Gold-set evaluation for a configured workflow.
+"""Gold-set evaluation for a workflow.
 
 A dataset is a folder with a ``cases.json`` manifest and the sample
 documents it names. Each case records the expected class, the
@@ -10,7 +10,7 @@ assumed.
 Metrics: classification accuracy, field extraction accuracy over
 expected fields, evidence verbatim rate over extracted values,
 validation catch rate over planted errors, and escalation rate.
-Run the same dataset after every config or prompt change; a metric
+Run the same dataset after every model or prompt change; a metric
 that moves the wrong way is a regression, whatever the demo says.
 """
 from __future__ import annotations
