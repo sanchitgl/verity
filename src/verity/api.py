@@ -84,6 +84,10 @@ def Model(name: str | None = None, **overrides: Any) -> _ModelSpec:
       endpoint, key from ``ANTHROPIC_API_KEY``, and no temperature
       sent, because newer Claude models reject one below their
       default through that endpoint.
+    - ``jev...``: the TypeSafe Jev decision model, for example
+      ``jev-1.16.0``. Key from ``TYPESAFE_API_KEY``. Decision
+      stages only: classification, validation, orientation.
+      Extraction needs a chat model.
     - ``fake``: the scripted offline provider. Pass ``rules`` as a
       list of dicts or ``FakeRule`` objects.
 
@@ -137,6 +141,12 @@ def _model_shorthand(name: str) -> dict[str, Any]:
                 "api_key_env": "OPENAI_API_KEY", "temperature": 0.0,
                 "timeout_seconds": 120.0,
                 "structured_output": "json_schema"}
+    if name.startswith("jev"):
+        return {"provider": "jev", "model": name,
+                "base_url": "https://api.typesafe.ai/v1",
+                "api_key_env": "TYPESAFE_API_KEY",
+                "interface": "decision",
+                "timeout_seconds": 60.0}
     if name.startswith("claude"):
         return {"provider": "openai_compatible", "model": name,
                 "base_url": "https://api.anthropic.com/v1",
@@ -145,7 +155,7 @@ def _model_shorthand(name: str) -> dict[str, Any]:
                 "structured_output": "json_schema"}
     raise WorkflowError(
         f"unknown model shorthand {name!r}; use 'ollama/<model>', a "
-        "gpt or o-series name, a claude name, 'fake', or pass "
+        "gpt or o-series name, a claude name, a jev name, 'fake', or pass "
         "base_url and api_key_env explicitly")
 
 

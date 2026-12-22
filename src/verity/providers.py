@@ -274,6 +274,219 @@ class DecisionHttpProvider:
         )
 
 
+class JevProvider:
+    """TypeSafe Jev, the decision model, spoken natively.
+
+    Jev is not a chat model. It takes a state plus typed questions
+    and returns probabilities: a ``choice`` question picks one of
+    named options, a ``noul`` question returns the probability
+    that the answer is yes. This provider translates Verity
+    decision payloads into that shape:
+
+    - classification: one choice question, options are the
+      document classes with their descriptions as criteria, plus
+      ``unknown``. State is the document text, truncated to
+      ``MAX_STATE_CHARS`` characters.
+    - validation: one noul question per field, asking whether the
+      evidence quote supports the extracted value. A document's
+      fields go in a single Jev call through ``decide_many``.
+    - orientation: one choice question over the four rotations.
+
+    Extraction is not offered. Jev does not generate text, so the
+    extraction stage needs a chat model; ``validate()`` rejects
+    Jev there before anything runs.
+    """
+
+    MAX_STATE_CHARS = 60_000
+    DEFAULT_ENDPOINT = "https://api.typesafe.ai/v1/systemone"
+
+    def __init__(self, spec: _ModelSpec, transport: Transport | None = None):
+        self._spec = spec
+        self.transport = transport or _urllib_transport
+
+    @property
+    def endpoint(self) -> str:
+        spec = self._spec
+        if spec.endpoint_url:
+            return spec.endpoint_url
+        base = (spec.base_url or "").rstrip("/")
+        if base and "api.openai.com" not in base:
+            return base if base.endswith("/systemone") else base + "/systemone"
+        return self.DEFAULT_ENDPOINT
+
+    def decide(self, payload: Mapping[str, Any], stage: str = "") -> DecisionResult:
+        task = str(payload.get("task", ""))
+        data = payload.get("input", {})
+        if not isinstance(data, Mapping):
+            raise ProviderError(f"jev payload input must be an object, got {data!r}")
+        if task == "document_classification":
+            return self._classify(data)
+        if task == "evidence_support":
+            return self.decide_many([payload], stage=stage)[0]
+        if task == "orientation_detection":
+            return self._orient(data)
+        raise ProviderError(
+            f"jev cannot run task {task or stage!r}; Jev is a decision "
+            "model for classification, validation, and orientation. "
+            "Extraction needs a chat model such as Model('gpt-4o').")
+
+    def decide_many(self, payloads: list[Mapping[str, Any]],
+                    stage: str = "") -> list[DecisionResult]:
+        """All validation fields for one document in one Jev call."""
+        fields = []
+        questions: dict[str, Any] = {}
+        for payload in payloads:
+            data = payload.get("input", {})
+            if not isinstance(data, Mapping) or \
+                    payload.get("task") != "evidence_support":
+                return [self.decide(item, stage=stage) for item in payloads]
+            field = str(data.get("field", ""))
+            fields.append(field)
+            questions[field] = {
+                "type": "noul",
+                "instructions": (
+                    f"Does the evidence quote support that the field "
+                    f"{field!r} has the value {data.get('value')!r}? "
+                    f"Field meaning: {data.get('meaning') or 'not given'}. "
+                    f"Evidence quote from page {data.get('page')}: "
+                    f"{data.get('evidence_quote', '')!r}. Answer yes only "
+                    "if the quote directly supports that exact value."),
+            }
+        state = {"fields": [
+            {"field": item["input"].get("field"),
+             "meaning": item["input"].get("meaning", ""),
+             "value": item["input"].get("value"),
+             "evidence_quote": item["input"].get("evidence_quote", ""),
+             "page": item["input"].get("page")}
+            for item in payloads]}
+        answers, parsed, latency = self._call(state, questions)
+        results = []
+        for field in fields:
+            noul = self._noul(answers, field)
+            supported = noul >= 0.5
+            results.append(DecisionResult(
+                label="supported" if supported else "unsupported",
+                confidence=noul if supported else 1.0 - noul,
+                supported=supported,
+                reason=f"Jev probability the evidence supports the "
+                       f"value: {noul:.2f}",
+                model=str(parsed.get("model", self._spec.model)),
+                provider="jev", latency_ms=latency, raw=dict(parsed)))
+        return results
+
+    def _classify(self, data: Mapping[str, Any]) -> DecisionResult:
+        classes = data.get("classes", [])
+        criteria: dict[str, Any] = {}
+        for item in classes:
+            if isinstance(item, Mapping) and item.get("name"):
+                criteria[str(item["name"])] = item.get("description") or None
+        if not criteria:
+            raise ProviderError("jev classification payload has no classes")
+        criteria.setdefault(
+            "unknown", "None of the other document classes fits this document.")
+        questions = {"document_class": {
+            "type": "choice",
+            "instructions": (
+                "Which document class is this document? Judge by what "
+                "the document is, not by which class is closest. "
+                "Choose unknown when none of the classes fits."),
+            "criteria": criteria,
+        }}
+        text = str(data.get("text", ""))[: self.MAX_STATE_CHARS]
+        answers, parsed, latency = self._call(text, questions)
+        label, confidence = self._choice(answers, "document_class", criteria)
+        return DecisionResult(
+            label=label, confidence=confidence,
+            reason=f"Jev chose {label} at {confidence:.2f}",
+            model=str(parsed.get("model", self._spec.model)),
+            provider="jev", latency_ms=latency, raw=dict(parsed))
+
+    def _orient(self, data: Mapping[str, Any]) -> DecisionResult:
+        criteria = {
+            "0": "Upright, reads normally, no rotation.",
+            "90": "Rotated 90 degrees clockwise from upright.",
+            "180": "Upside down, rotated 180 degrees from upright.",
+            "270": "Rotated 270 degrees clockwise from upright.",
+        }
+        questions = {"rotation": {
+            "type": "choice",
+            "instructions": (
+                "How far clockwise is this page rotated from upright? "
+                "Judge from the text direction and layout. When the "
+                "page reads normally, choose 0."),
+            "criteria": criteria,
+        }}
+        text = str(data.get("text", ""))[: self.MAX_STATE_CHARS]
+        answers, parsed, latency = self._call(text, questions)
+        label, confidence = self._choice(answers, "rotation", criteria)
+        return DecisionResult(
+            label=label, confidence=confidence,
+            reason=f"Jev chose rotation {label} at {confidence:.2f}",
+            model=str(parsed.get("model", self._spec.model)),
+            provider="jev", latency_ms=latency, raw=dict(parsed))
+
+    def _call(self, state: Any, questions: Mapping[str, Any]):
+        spec = self._spec
+        headers = {"Content-Type": "application/json"}
+        key = _api_key(spec)  # raises naming TYPESAFE_API_KEY when unset
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        body = {"model": spec.model, "state": state,
+                "questions": dict(questions)}
+        started = time.perf_counter()
+        parsed = self.transport(self.endpoint, headers,
+                                json.dumps(body, default=str).encode("utf-8"),
+                                spec.timeout_seconds)
+        latency = (time.perf_counter() - started) * 1000
+        answers = parsed.get("answers")
+        if not isinstance(answers, Mapping):
+            raise ProviderError(
+                f"jev response needs an 'answers' object: {str(parsed)[:300]}")
+        return answers, parsed, latency
+
+    @staticmethod
+    def _answer(answers: Mapping[str, Any], question_id: str) -> Mapping[str, Any]:
+        answer = answers.get(question_id)
+        if not isinstance(answer, Mapping):
+            raise ProviderError(
+                f"jev response is missing an answer for {question_id!r}: "
+                f"{str(dict(answers))[:300]}")
+        return answer
+
+    @classmethod
+    def _choice(cls, answers: Mapping[str, Any], question_id: str,
+                criteria: Mapping[str, Any]) -> tuple[str, float]:
+        answer = cls._answer(answers, question_id)
+        label = answer.get("choice")
+        if not isinstance(label, str) or label not in criteria:
+            raise ProviderError(
+                f"jev choice answer must be one of {', '.join(criteria)}, "
+                f"got {label!r}")
+        confidence = answer.get("confidence")
+        if not isinstance(confidence, (int, float)) or \
+                isinstance(confidence, bool):
+            probabilities = answer.get("probabilities")
+            confidence = probabilities.get(label) \
+                if isinstance(probabilities, Mapping) else None
+        if not isinstance(confidence, (int, float)) or \
+                isinstance(confidence, bool) or \
+                not 0.0 <= float(confidence) <= 1.0:
+            raise ProviderError(
+                f"jev choice confidence must be from 0 to 1, got {confidence!r}")
+        return label, float(confidence)
+
+    @classmethod
+    def _noul(cls, answers: Mapping[str, Any], question_id: str) -> float:
+        answer = cls._answer(answers, question_id)
+        noul = answer.get("noul")
+        if not isinstance(noul, (int, float)) or isinstance(noul, bool) or \
+                not 0.0 <= float(noul) <= 1.0:
+            raise ProviderError(
+                f"jev noul answer for {question_id!r} must be a probability "
+                f"from 0 to 1, got {noul!r}")
+        return float(noul)
+
+
 class FakeProvider:
     """Scripted responses for offline demos, tests, and evals.
 
@@ -345,4 +558,6 @@ def build_provider(spec: _ModelSpec) -> Any:
         return OpenAICompatibleProvider(spec)
     if spec.provider == "decision_http":
         return DecisionHttpProvider(spec)
+    if spec.provider == "jev":
+        return JevProvider(spec)
     return FakeProvider(spec)

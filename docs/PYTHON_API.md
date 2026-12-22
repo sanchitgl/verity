@@ -83,9 +83,11 @@ does.
 | `ollama/<model>` | `http://localhost:11434/v1` | none | 0.0 |
 | `gpt...`, `o1`/`o3`/`o4` style | `https://api.openai.com/v1` | `OPENAI_API_KEY` | 0.0 |
 | `claude...` | `https://api.anthropic.com/v1` | `ANTHROPIC_API_KEY` | not sent |
+| `jev...` | `https://api.typesafe.ai/v1/systemone` | `TYPESAFE_API_KEY` | n/a, decision model |
 | `fake` | scripted offline provider | none | n/a |
 
-Claude runs through the Anthropic OpenAI-compatible endpoint.
+Jev is TypeSafe's decision model, covered below. Claude runs
+through the Anthropic OpenAI-compatible endpoint.
 No temperature is sent because newer Claude models reject one
 below their default through that endpoint. Prompt caching is not
 available through the compatibility layer.
@@ -102,6 +104,34 @@ workflow.set_model(
     Model(provider="decision_http",
           endpoint_url="https://decisions.example.com/validate"))
 ```
+
+
+### Jev, the TypeSafe decision model
+
+Jev is not a chat model. It takes a state plus typed questions
+and returns probabilities, which fits the decision stages
+directly. Name it like any other model:
+
+```python
+workflow.set_model("classification", Model("jev-1.16.0"))
+workflow.set_model("extraction", Model("gpt-4o"))
+workflow.set_model("validation", Model("jev-1.16.0"))
+```
+
+The key comes from `TYPESAFE_API_KEY`. Classification becomes
+one Jev choice question, with your document classes and their
+descriptions as the options, plus `unknown`. Validation becomes
+one yes or no probability question per field, asking whether
+the evidence quote supports the extracted value, and every
+field of a document goes in a single Jev call. Orientation is a
+choice over the four rotations. Document text sent as state is
+truncated at 60,000 characters.
+
+Extraction still needs a chat model. Jev does not generate
+text, so `validate()` rejects Jev for extraction and names the
+fix. Keep Jev for classification, validation, and orientation,
+where a calibrated probability is exactly what the stage
+needs.
 
 An unknown shorthand raises instead of guessing an endpoint. For
 any other OpenAI-compatible server, pass the model name with

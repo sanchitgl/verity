@@ -50,7 +50,7 @@ class Stage(str, Enum):
 MODEL_STAGES = (Stage.ORIENTATION, Stage.CLASSIFICATION,
                 Stage.EXTRACTION, Stage.VALIDATION)
 
-ProviderName = Literal["fake", "openai_compatible", "decision_http"]
+ProviderName = Literal["fake", "openai_compatible", "decision_http", "jev"]
 FieldType = Literal["string", "number", "integer", "boolean", "date", "enum",
                     "list"]
 ScalarFieldType = Literal["string", "number", "integer", "boolean", "date",
@@ -91,7 +91,8 @@ class _ModelSpec(StrictModel):
     same chat completions API, including local servers, through
     ``base_url``. ``decision_http`` posts JSON to a decision
     endpoint, for example a TypeScript service or a decision API,
-    and expects a label and confidence back. ``fake`` runs scripted
+    and expects a label and confidence back. ``jev`` calls the
+    TypeSafe Jev decision model natively. ``fake`` runs scripted
     responses offline. Custom providers registered in code with
     ``register_provider`` are also valid names here.
     """
@@ -113,7 +114,7 @@ class _ModelSpec(StrictModel):
 
     @model_validator(mode="after")
     def _check_provider(self) -> "_ModelSpec":
-        known = ("fake", "openai_compatible", "decision_http")
+        known = ("fake", "openai_compatible", "decision_http", "jev")
         if self.provider not in known and self.provider not in _CUSTOM_PROVIDERS:
             raise ValueError(
                 f"provider {self.provider!r} is not one of {', '.join(known)} "
@@ -122,6 +123,9 @@ class _ModelSpec(StrictModel):
             raise ValueError("openai_compatible provider requires a model name")
         if self.provider == "decision_http" and not self.endpoint_url:
             raise ValueError("decision_http provider requires endpoint_url")
+        if self.provider == "jev" and not self.model:
+            raise ValueError("jev provider requires a model name, "
+                             "for example Model('jev-1.16.0')")
         return self
 
 
@@ -351,7 +355,7 @@ class _WorkflowSpec(StrictModel):
             if stages.enabled(stage):
                 model = self.model_for(stage)  # raises when unset
                 if stage is Stage.EXTRACTION and (
-                        model.provider == "decision_http"
+                        model.provider in ("decision_http", "jev")
                         or model.interface == "decision"):
                     raise ValueError(
                         "the extraction stage needs a chat provider; "

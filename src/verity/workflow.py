@@ -731,13 +731,22 @@ class Workflow:
         extraction_model = self._models.get(
             "extraction", self._default_model)
         if stages.extraction and extraction_model is not None and (
-                extraction_model.provider == "decision_http"
+                extraction_model.provider in ("decision_http", "jev")
                 or extraction_model.interface == "decision"):
-            problems.append(
-                "Step 1: the extraction stage needs a chat model; "
-                "decision services cannot extract fields and "
-                "evidence. Call workflow.set_model('extraction', "
-                "Model('gpt-4o')) or another chat model.")
+            if extraction_model.provider == "jev":
+                problems.append(
+                    "Step 1: Jev cannot extract. Jev is a decision "
+                    "model and does not generate text, so the "
+                    "extraction stage needs a chat model. Call "
+                    "workflow.set_model('extraction', Model('gpt-4o')) "
+                    "or another chat model, and keep Jev for "
+                    "classification, validation, or orientation.")
+            else:
+                problems.append(
+                    "Step 1: the extraction stage needs a chat model; "
+                    "decision services cannot extract fields and "
+                    "evidence. Call workflow.set_model('extraction', "
+                    "Model('gpt-4o')) or another chat model.")
         if not self._classes:
             problems.append(
                 "Step 2 incomplete: no document classes added. Call "
@@ -1029,18 +1038,44 @@ class Workflow:
                 raise StructuredOutputError(
                     f"validation results are missing fields: {', '.join(missing)}")
             return verdicts
-        verdicts = {}
+        payloads = []
         for item in document_spec.fields:
             entry = extractions.get(item.name, {})
-            payload = {
+            payloads.append({
                 "stage": "validation", "task": "evidence_support",
                 "input": {"doc_id": document.doc_id, "field": item.name,
                           "meaning": item.description, "value": entry.get("value"),
                           "evidence_quote": entry.get("quote", ""),
                           "page": entry.get("page")},
-            }
-            result = self._decide(Stage.VALIDATION, document.doc_id,
-                                  payload, audit, calls)
+            })
+        provider = self.providers[Stage.VALIDATION.value]
+        if hasattr(provider, "decide_many"):
+            # One call for every field, for example Jev questions.
+            calls[Stage.VALIDATION.value] = \
+                calls.get(Stage.VALIDATION.value, 0) + 1
+            results = provider.decide_many(payloads, stage="validation")
+            if len(results) != len(payloads):
+                raise StructuredOutputError(
+                    "validation decide_many returned "
+                    f"{len(results)} results for {len(payloads)} fields")
+            first = results[0] if results else None
+            self._audit(
+                audit, Stage.VALIDATION, document.doc_id, "accepted",
+                provider=first.provider if first else "",
+                model=first.model if first else "",
+                input_hash=_hash_text(json.dumps(
+                    payloads, sort_keys=True, default=str)),
+                output_summary=", ".join(
+                    f"{payload['input']['field']} {result.label} at "
+                    f"{result.confidence}"
+                    for payload, result in zip(payloads, results)),
+                latency_ms=round(first.latency_ms, 3) if first else 0.0)
+        else:
+            results = [self._decide(Stage.VALIDATION, document.doc_id,
+                                    payload, audit, calls)
+                       for payload in payloads]
+        verdicts = {}
+        for item, result in zip(document_spec.fields, results):
             supported = result.supported
             if supported is None:
                 supported = result.label.lower() in {"supported", "yes", "true", "pass"}

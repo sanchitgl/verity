@@ -56,9 +56,9 @@ You declare values; evidence is automatic. Every extracted value
 arrives with a verbatim quote, a page, and a confidence, because
 the generated schema requires it. Contracts support scalars,
 string enums, optional fields, and lists of scalars or nested
-contracts. `Model(...)` shorthands cover Ollama, OpenAI, and
-Claude, with explicit endpoint overrides for anything else
-OpenAI-compatible. See the [Python API reference](docs/PYTHON_API.md).
+contracts. `Model(...)` shorthands cover Ollama, OpenAI, Claude, and
+TypeSafe's Jev decision model, with explicit endpoint
+overrides for anything else OpenAI-compatible. See the [Python API reference](docs/PYTHON_API.md).
 
 The core idea is reliability, enforced in layers, cheapest and
 most deterministic first:
@@ -112,6 +112,20 @@ service or a decision API:
 validation = Model(provider="decision_http",
                    endpoint_url="https://decisions.example.com/validate")
 ```
+
+TypeSafe's Jev decision model works natively, no endpoint code
+needed. It fits classification, validation, and orientation,
+where a calibrated probability is what the stage needs.
+Extraction still needs a chat model, because Jev does not
+generate text:
+
+```python
+workflow.set_model("classification", Model("jev-1.16.0"))
+workflow.set_model("extraction", Model("gpt-4o"))
+workflow.set_model("validation", Model("jev-1.16.0"))
+```
+
+The Jev key comes from `TYPESAFE_API_KEY`.
 
 Keys are read from the environment variable named by
 `api_key_env` and never live in code.
