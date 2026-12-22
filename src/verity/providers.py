@@ -1,0 +1,289 @@
+"""Model providers: one small protocol per model shape.
+
+Chat stages talk to a provider with a ``complete`` method.
+Decision stages talk to a provider with a ``decide`` method that
+returns a label and a confidence, which is the shape a TypeScript
+service or a decision API naturally exposes. Orientation,
+classification, and validation can run on either shape; extraction
+needs a chat provider. A provider may implement both.
+
+Built in providers use only the standard library plus Pydantic.
+The OpenAI-compatible provider speaks the chat completions API, so
+the same config shape reaches OpenAI, a compatible gateway, or a
+local server such as Ollama or vLLM by changing ``base_url`` and
+``model``. The fake provider runs scripted responses offline and
+records every call by stage, which is how the tests prove a
+disabled stage makes zero calls.
+"""
+from __future__ import annotations
+
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+from typing import Any, Callable, Mapping, Protocol, runtime_checkable
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from .config import ConfigError, ModelConfig, custom_provider_factory
+
+
+class ProviderError(RuntimeError):
+    """A model call failed. The workflow routes to human review."""
+
+
+class Message(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    role: str
+    content: str
+
+
+class ProviderResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    text: str
+    model: str = ""
+    provider: str = ""
+    latency_ms: float = 0.0
+    usage: dict[str, Any] = Field(default_factory=dict)
+
+
+class DecisionResult(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    label: str
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    supported: bool | None = None
+    reason: str = ""
+    model: str = ""
+    provider: str = ""
+    latency_ms: float = 0.0
+    raw: dict[str, Any] = Field(default_factory=dict)
+
+
+@runtime_checkable
+class ChatProvider(Protocol):
+    def complete(self, messages: list[Message],
+                 response_schema: Mapping[str, Any] | None = None,
+                 stage: str = "") -> ProviderResponse:
+        ...
+
+
+@runtime_checkable
+class DecisionProvider(Protocol):
+    def decide(self, payload: Mapping[str, Any], stage: str = "") -> DecisionResult:
+        ...
+
+
+# Transport seam for tests: (url, headers, body bytes, timeout) -> parsed JSON.
+Transport = Callable[[str, Mapping[str, str], bytes, float], Mapping[str, Any]]
+
+
+def _urllib_transport(url: str, headers: Mapping[str, str], body: bytes,
+                      timeout: float) -> Mapping[str, Any]:
+    request = urllib.request.Request(url, data=body, method="POST",
+                                     headers=dict(headers))
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            payload = response.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:500]
+        raise ProviderError(f"model endpoint returned HTTP {exc.code}: {detail}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise ProviderError(f"model endpoint unreachable: {exc}") from exc
+    try:
+        parsed = json.loads(payload)
+    except json.JSONDecodeError as exc:
+        raise ProviderError(
+            f"model endpoint returned non-JSON output: {payload[:200]!r}") from exc
+    if not isinstance(parsed, dict):
+        raise ProviderError("model endpoint returned JSON that is not an object")
+    return parsed
+
+
+def _api_key(config: ModelConfig) -> str:
+    if not config.api_key_env:
+        return ""
+    key = os.environ.get(config.api_key_env, "")
+    if not key:
+        raise ConfigError(
+            f"environment variable {config.api_key_env} named by api_key_env "
+            "is not set; export the key there instead of putting it in the config")
+    return key
+
+
+class OpenAICompatibleProvider:
+    """Chat completions over HTTP, standard library only."""
+
+    def __init__(self, config: ModelConfig, transport: Transport | None = None):
+        self.config = config
+        self.transport = transport or _urllib_transport
+
+    def complete(self, messages: list[Message],
+                 response_schema: Mapping[str, Any] | None = None,
+                 stage: str = "") -> ProviderResponse:
+        config = self.config
+        body: dict[str, Any] = {
+            "model": config.model,
+            "messages": [message.model_dump() for message in messages],
+            "temperature": config.temperature,
+        }
+        if response_schema is not None:
+            if config.structured_output == "json_schema":
+                body["response_format"] = {
+                    "type": "json_schema",
+                    "json_schema": {"name": f"{stage or 'result'}_result",
+                                    "schema": dict(response_schema),
+                                    "strict": True},
+                }
+            elif config.structured_output == "json_object":
+                body["response_format"] = {"type": "json_object"}
+        headers = {"Content-Type": "application/json"}
+        key = _api_key(config)
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        url = config.base_url.rstrip("/") + "/chat/completions"
+        started = time.perf_counter()
+        parsed = self.transport(url, headers, json.dumps(body).encode("utf-8"),
+                                config.timeout_seconds)
+        latency = (time.perf_counter() - started) * 1000
+        try:
+            content = parsed["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise ProviderError(
+                f"unexpected chat completions response shape: {str(parsed)[:300]}") from exc
+        if isinstance(content, list):  # content parts from some gateways
+            content = "".join(str(part.get("text", "")) for part in content
+                              if isinstance(part, Mapping))
+        return ProviderResponse(
+            text=str(content),
+            model=str(parsed.get("model", config.model)),
+            provider="openai_compatible",
+            latency_ms=latency,
+            usage=parsed.get("usage", {}) if isinstance(parsed.get("usage"), Mapping) else {},
+        )
+
+
+class DecisionHttpProvider:
+    """A decision endpoint: POST JSON, expect a label and confidence.
+
+    Request body: ``{"stage": ..., "task": ..., "input": {...}}``.
+    Expected response: ``{"label": ..., "confidence": ...}`` with
+    optional ``supported`` and ``reason`` for validation calls, and
+    a rotation label such as ``"90"`` for orientation calls.
+    """
+
+    def __init__(self, config: ModelConfig, transport: Transport | None = None):
+        self.config = config
+        self.transport = transport or _urllib_transport
+
+    def decide(self, payload: Mapping[str, Any], stage: str = "") -> DecisionResult:
+        config = self.config
+        headers = {"Content-Type": "application/json"}
+        key = _api_key(config)
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        started = time.perf_counter()
+        parsed = self.transport(config.endpoint_url, headers,
+                                json.dumps(dict(payload)).encode("utf-8"),
+                                config.timeout_seconds)
+        latency = (time.perf_counter() - started) * 1000
+        label = parsed.get("label", parsed.get("decision", ""))
+        if isinstance(label, (int, float)) and not isinstance(label, bool):
+            label = str(int(label)) if float(label).is_integer() else str(label)
+        if not isinstance(label, str) or not label:
+            raise ProviderError(
+                f"decision endpoint response needs a string 'label': {str(parsed)[:300]}")
+        confidence = parsed.get("confidence", 0.0)
+        if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
+            raise ProviderError("decision endpoint 'confidence' must be a number")
+        if not 0.0 <= float(confidence) <= 1.0:
+            raise ProviderError(
+                f"decision endpoint 'confidence' must be from 0 to 1, got {confidence}")
+        supported = parsed.get("supported")
+        return DecisionResult(
+            label=label,
+            confidence=float(confidence),
+            supported=bool(supported) if isinstance(supported, bool) else None,
+            reason=str(parsed.get("reason", "")),
+            model=config.model or config.endpoint_url,
+            provider="decision_http",
+            latency_ms=latency,
+            raw=dict(parsed),
+        )
+
+
+class FakeProvider:
+    """Scripted responses for offline demos, tests, and evals.
+
+    Rules from the config are tried in order; a rule fires when all
+    of its match strings appear in the prompt or payload. A queue of
+    one-shot responses can be supplied in code for repair tests.
+    Every call is recorded on ``calls`` with its stage, so tests can
+    assert that a disabled stage was never called.
+    """
+
+    def __init__(self, config: ModelConfig | None = None,
+                 queue: list[Any] | None = None):
+        self.config = config or ModelConfig(provider="fake", model="fake")
+        self.queue = list(queue or [])
+        self.calls: list[dict[str, Any]] = []
+
+    def calls_for(self, stage: str) -> int:
+        return sum(1 for call in self.calls if call["stage"] == stage)
+
+    def _next(self, haystack: str) -> Any:
+        if self.queue:
+            return self.queue.pop(0)
+        for rule in self.config.rules:
+            if all(match in haystack for match in rule.matches):
+                return rule.response
+        raise ProviderError(
+            "fake provider has no scripted response for this prompt; "
+            f"prompt starts with: {haystack[:160]!r}")
+
+    def complete(self, messages: list[Message],
+                 response_schema: Mapping[str, Any] | None = None,
+                 stage: str = "") -> ProviderResponse:
+        haystack = "\n".join(message.content for message in messages)
+        self.calls.append({"kind": "complete", "stage": stage,
+                           "messages": [m.model_dump() for m in messages]})
+        response = self._next(haystack)
+        text = response if isinstance(response, str) else json.dumps(response)
+        return ProviderResponse(text=text, model=self.config.model or "fake",
+                                provider="fake", latency_ms=0.0)
+
+    def decide(self, payload: Mapping[str, Any], stage: str = "") -> DecisionResult:
+        haystack = json.dumps(dict(payload), sort_keys=True, default=str)
+        self.calls.append({"kind": "decide", "stage": stage,
+                           "payload": dict(payload)})
+        response = self._next(haystack)
+        if not isinstance(response, Mapping):
+            raise ProviderError("fake decision response must be an object")
+        label = response.get("label", "")
+        if isinstance(label, (int, float)) and not isinstance(label, bool):
+            label = str(int(label))
+        return DecisionResult(
+            label=str(label),
+            confidence=float(response.get("confidence", 0.0)),
+            supported=response.get("supported")
+            if isinstance(response.get("supported"), bool) else None,
+            reason=str(response.get("reason", "")),
+            model=self.config.model or "fake",
+            provider="fake",
+            raw=dict(response),
+        )
+
+
+def build_provider(config: ModelConfig) -> Any:
+    """Instantiate the provider a ModelConfig names."""
+    factory = custom_provider_factory(config.provider)
+    if factory is not None:
+        return factory(config)
+    if config.provider == "openai_compatible":
+        return OpenAICompatibleProvider(config)
+    if config.provider == "decision_http":
+        return DecisionHttpProvider(config)
+    return FakeProvider(config)

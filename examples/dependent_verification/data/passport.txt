@@ -1,0 +1,6 @@
+PASSPORT
+United States of America
+Holder name: Maya Rao
+Date of birth: 2019-04-12
+Passport number: X1234567
+Date of expiry: 2030-01-15

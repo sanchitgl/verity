@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "verity"
+version = "0.1.0"
+description = "Reliability-first configurable document intelligence: classify, extract with evidence, verify, validate, resolve conflicts, or route to a human."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Sanchit Goel" }]
+dependencies = ["pydantic>=2.7"]
+
+[project.scripts]
+verity = "verity.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
