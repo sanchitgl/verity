@@ -122,7 +122,7 @@ Python 3.11 or newer. The one core dependency is Pydantic v2.
 
 ```bash
 pip install -e .
-python examples/dependent_verification.py fake
+python examples/dependent_verification.py
 ```
 
 One example file, `examples/dependent_verification.py`, holds a
@@ -131,13 +131,13 @@ document class, a model per stage, the document classes, which
 fields belong to which class, stage toggles, then validate and
 run. Copy it and adapt it.
 
-With `fake` it runs fully offline on scripted answers: five
-synthetic documents (birth certificate, marriage certificate, tax
-form, passport, utility bill), then a gold-set eval where a
-certified copy plants a wrong marriage year for the validation
-stage to catch. Pass nothing for a local Ollama model, or
-`openai` or `anthropic` with the matching API key set. Gold-set
-evaluation is also a library call,
+It runs five synthetic documents (birth certificate, marriage
+certificate, tax form, passport, utility bill) against a local
+Ollama model by default, so Ollama must be running with
+llama3.2:1b pulled. To use hosted models instead, change the
+model strings in the example, for example to `gpt-4o` or
+`claude-sonnet-4-5`, and set the matching API key. Gold-set
+evaluation is a library call,
 `run_evals(workflow, dataset_dir)`, so it runs in your test
 suite or CI with no extra tooling.
 

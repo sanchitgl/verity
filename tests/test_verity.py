@@ -8,7 +8,6 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
 
 from pydantic import ValidationError
 
@@ -31,7 +30,7 @@ from verity.providers import (
 )
 from verity.evaluation import normalize
 from verity.schemas import extraction_model
-from dependent_verification import build_workflow
+from example_workflow import build_workflow
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "dependent_verification"
 

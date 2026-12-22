@@ -3,7 +3,10 @@
 Configuration is step by step in code. Each section is set
 separately, inspected separately, and validated together at the
 end, with errors naming the missing step. There is no config
-file.
+file. For a complete workflow in one file, run
+`python examples/dependent_verification.py`. It uses a local
+Ollama model by default; change the model strings in the file
+to use a hosted model instead.
 
 ```python
 from datetime import date
