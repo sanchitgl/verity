@@ -8,11 +8,12 @@ gold-set eval, where a certified copy plants a wrong marriage year
 for the validation stage to catch.
 
     python examples/dependent_verification/run_demo.py
+    python examples/dependent_verification/run_demo.py workflow.ollama.toml
 
-To use a real model, edit workflow.toml and replace a stage block
-with an openai_compatible provider, a model name, and api_key_env
-naming the environment variable that holds the key. Nothing else
-changes. To stop paying for a stage, set it to false under
+With no argument the demo loads workflow.toml, the offline fake
+provider config. Pass another config file name to run the same
+demo against a real model, for example workflow.ollama.toml for a
+local Ollama model. To stop paying for a stage, set it to false under
 [stages]; it will make zero model calls.
 """
 from __future__ import annotations
@@ -29,7 +30,12 @@ HERE = Path(__file__).resolve().parent
 
 
 def main() -> int:
-    workflow = Workflow.from_toml(str(HERE / "workflow.toml"))
+    config_name = sys.argv[1] if len(sys.argv) > 1 else "workflow.toml"
+    config_path = Path(config_name)
+    if not config_path.is_absolute() and not config_path.exists():
+        config_path = HERE / config_name
+    print(f"config: {config_path}")
+    workflow = Workflow.from_toml(str(config_path))
     names = ["birth_certificate", "marriage_certificate", "tax_form",
              "passport", "utility_bill"]
     documents = [load_document(HERE / "data" / f"{name}.txt") for name in names]
