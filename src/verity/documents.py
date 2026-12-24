@@ -1,12 +1,4 @@
-"""Document input: pages of text, with the source file as reference.
-
-Parsing and OCR stay outside the framework. A user with PDFs plugs
-in a parser that turns a file into pages of text; the framework
-ships a plain text parser and treats a PDF path as a pass-through
-reference that still needs a parser plugin to produce text. Pages
-may carry an image reference and rotation metadata, which the
-orientation stage reads and corrects.
-"""
+"""Numbered pages with optional in-memory JPEGs for vision models."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -21,6 +13,7 @@ class Page(BaseModel):
     number: int = Field(ge=1)
     text: str = ""
     image_ref: str = ""
+    jpeg: bytes | None = Field(default=None, exclude=True, repr=False)
     rotation: int = 0  # degrees clockwise the page is known to be rotated
 
     @model_validator(mode="after")
@@ -97,16 +90,13 @@ class ParserRequiredError(RuntimeError):
 
 
 def load_document(path: str | Path, parser: Parser | None = None) -> DocumentInput:
-    """Load one document from disk.
-
-    Text files load directly. Anything else, including PDF, goes to
-    the supplied parser plugin; without one this raises with the
-    reason, because silently treating a PDF as text would poison
-    every later stage.
-    """
+    """Read text, Markdown or PDF. Explicit parser plugins take precedence."""
     file_path = Path(path)
     if parser is not None:
         return parser.parse(file_path)
+    if file_path.suffix.lower() == ".pdf":
+        from .pdf import PdfParser
+        return PdfParser().parse(file_path)
     if file_path.suffix.lower() in {".txt", ".md"}:
         return TextFileParser().parse(file_path)
     raise ParserRequiredError(

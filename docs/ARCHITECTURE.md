@@ -10,7 +10,7 @@ boundary is deterministic, validated, and audited.
 ```text
 workflow configured step by step in code
                                   |
-document (pages of text)          v
+document (text/images)            v
   -> orientation      (toggle, decision or chat model)
   -> classification   (toggle, chat model or decision endpoint)
   -> extraction       (toggle, chat model, generated Pydantic schema)
@@ -95,9 +95,8 @@ caching can reuse the prefix across a batch.
 
 ## Deliberately not built
 
-- **OCR and parsing.** Input is pages of text through a parser
-  plugin protocol. A PDF without a parser raises instead of being
-  treated as text.
+- **OCR.** The optional PDF parser renders images and extracts embedded
+  text. Bring an OCR parser for independently checkable scan transcripts.
 - **A vector store or retrieval layer.** Documents are read whole
   per stage. Long-document retrieval is a plugin concern.
 - **Per-item list evidence.** List fields ship with one evidence

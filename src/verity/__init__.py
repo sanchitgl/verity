@@ -20,6 +20,7 @@ from ._spec import (
 from .api import (Contract, DocumentClassSetup, DocumentType,
                   FieldSetup, Model, Stages)
 from .documents import DocumentInput, Page, Parser, TextFileParser, load_document
+from .pdf import PdfParser
 from .evaluation import EvalReport, run_evals
 from .providers import (
     ChatProvider,
@@ -72,6 +73,7 @@ __all__ = [
     "OrientationDecision",
     "Page",
     "Parser",
+    "PdfParser",
     "ProviderError",
     "ProviderResponse",
     "Stage",

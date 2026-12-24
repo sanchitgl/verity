@@ -362,3 +362,155 @@ and reports classification accuracy, field accuracy, evidence
 verbatim rate, validation catch rate on planted errors, and
 escalation rate. It takes the workflow object directly, so it
 runs in a test suite or CI after any model or prompt change.
+
+## Field-specific review
+
+After declaring fields, set stricter limits where errors are costly.
+These are illustrative settings for the README example.
+
+```python
+workflow.set_thresholds(extraction=0.6, validation=0.7)
+workflow.set_field_thresholds("marriage_certificate", "marriage_date",
+                              extraction=0.90, validation=0.95)
+```
+
+Each call replaces overrides for one top-level field of one class.
+Omitted limits follow current defaults. Omit both to reset. Equality
+passes. Validation limits apply only when that stage runs. Thresholds
+cannot override failed checks. Lists use whole-field confidence.
+No additional model calls are made.
+
+Missing required values trigger review even with evidence verification
+disabled. Chat validation requires one verdict per field. Empty batches
+raise `WorkflowError`.
+
+## Evaluating review decisions
+
+```python
+from verity import run_evals
+
+report = run_evals(workflow, "path/to/labeled/cases")
+print(report.summary())
+print(report.coverage, report.selective_risk)
+```
+
+Coverage is finalized labeled documents divided by labeled documents.
+Selective risk is the fraction of finalized labeled documents with
+any wrong supplied class or expected field. Exact JSON comparison
+preserves leading zeros, case, types and list order. An absent field
+fails even for an explicit null label. Legacy normalized field accuracy
+is unchanged. Both metrics exclude unlabeled cases and return `None`
+for empty denominators. Class-only labels assess only classification.
+Neither metric establishes citation correctness.
+
+### Research and limits
+
+[Selective classification](https://arxiv.org/abs/1705.08500) motivates
+reporting errors together with coverage. This is an empirical measurement,
+with no statistical risk guarantee. [CaliDoc](https://arxiv.org/abs/2612.17853)
+motivates checking complete field values. This implementation does not
+perform conformal calibration. [ConfBench](https://arxiv.org/abs/2608.01792)
+and [Beyond Logprobs](https://arxiv.org/abs/2606.24420) motivate testing
+confidence under varying input quality. Treat scores as routing signals.
+Choose thresholds on development data, freeze them, then compare errors
+and review volume on separate documents grouped by source or template.
+Include poor scans and report counts by class and input quality.
+For line items, evaluate localization separately using a protocol such
+as [DocILE](https://arxiv.org/abs/2302.05658).
+
+## Independent readings and list counts
+
+These checks are optional and additive. Configure them after declaring
+fields. See examples/independent_readings.py for a runnable offline case.
+
+    workflow.set_blind_verification(Model("ollama/llama3.2:1b"))
+    workflow.set_dual_path(mapper=Model("ollama/llama3.2:1b"))
+    workflow.set_expected_count("receipt", "items", "row_count")
+
+- Blind verification asks a chat model to extract the typed fields from
+  the original pages in a fresh request. It sees no primary answer,
+  confidence or selected quote. This adds one call.
+- Dual path first inventories the original pages without a field schema.
+  Each quoted passage must occur on its cited page, ignoring whitespace.
+  A second request sees the verified inventory and field schema. Its
+  evidence must come from that inventory. This adds two calls.
+- Count checks accept a nonnegative integer or an integer field on the
+  same class. A missing list differs from an explicit empty list.
+  This check adds no calls. Declared required fields still follow the
+  existing missing-value rule for empty lists.
+
+Use either or both readers. Pass None to a setter to disable a reader
+or as the third count argument to remove a rule. Both readers require
+extraction and evidence verification. Choose providers allowed to see
+the full document. Decision-only providers can still handle the separate
+validation stage. A failed schema check permits one repair per request.
+Calls, including retries, count under extraction. Audit prompt versions
+distinguish blind, inventory and mapper requests.
+
+Inspect result.documents[0].fields["items"].readings for alternative
+values, quotes, pages, confidence and problems. Disagreements trigger
+human review and leave primary values unchanged. Present values use
+strict JSON comparison including list order. Both readings can miss the
+same optional value. Even matching counts can hide swapped or repeated
+items. A quote match checks presence only. The same model can repeat
+its errors across requests. No calibrated probability is inferred.
+
+Required fields cannot bypass review by disabling quote checks.
+Duplicate field verdicts in chat validation also trigger review.
+
+### Combining review policies
+
+Each field's extraction limit applies to the primary, blind and mapped
+values. Validation limits govern the separate support verdict only.
+A count mismatch triggers review regardless of confidence. An absent
+optional field may pass if every reader reports it absent. Count checks
+cannot detect a substitution that preserves length when all readers
+repeat the same mistake. Use printed row counts, never total quantity.
+
+## PDF input
+
+Install from this checkout with `pip install -e '.[pdf]'`. The reader
+uses PDFium and Pillow. No OCR engine or model download is included.
+
+    from verity import PdfParser, load_document
+
+    document = load_document("invoice.pdf")
+    workflow.set_vision(classification=True, extraction=True)
+    result = workflow.run_one(document)
+
+    # Alternatively, for uploads or smaller images
+    reader = PdfParser(dpi=110, max_edge=1500, max_pages=10)
+    uploaded = reader.parse_bytes(pdf_bytes, doc_id="invoice-42")
+
+The default limits are 32 MiB input, 20 pages, 144 DPI, 2048 pixels
+on the longest side and 12 MiB combined JPEG data before base64.
+Limits reject the document without truncating it. Split large PDFs or
+adjust these limits for the model context and request size. A malformed
+or locked PDF can fail during loading. Handle parser errors before run.
+Use process isolation and resource limits when handling untrusted uploads.
+Native parsing is serialized within this module.
+
+Both vision flags default to false. Set each independently. A true flag
+attaches every numbered JPEG alongside extracted page text during that
+primary stage, including retries. This sends full-page content to the
+configured endpoint. Choose an authorized vision-capable model with a
+compatible chat completions API. A custom provider must explicitly declare
+supports_vision = True and handle Message.page_images, a tuple of
+(page number, JPEG bytes) pairs. Decision-only stages cannot receive images.
+No URLs or local paths are opened from image_ref. Text-only documents
+continue to send plain prompts. For digital PDFs with both flags off,
+use PdfParser(render=False) to avoid rendering. Page bytes are omitted
+from serialized documents. Reload the original PDF before later vision use.
+
+Check document status before consuming values. For a page without embedded
+text, enable vision for each active primary document stage or supply OCR.
+Classification alone may finish on images. Extraction returns candidates
+for review when any page lacks text, even if quote checks are disabled.
+A missing or partial text layer can prevent a real quote from matching.
+Text matching cannot prove that the rendered page agrees with hidden text.
+The optional blind and inventory readers, orientation and semantic
+validation receive no JPEGs. Use OCR for independent text checks on scans.
+
+For a local demo, start Ollama with a compatible vision model already
+installed. Run `python examples/pdf_vision.py invoice.pdf --model gemma3:4b`.
+The demo omits semantic validation and prints extracted data to stdout.

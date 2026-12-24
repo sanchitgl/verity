@@ -155,14 +155,21 @@ evaluation is a library call,
 `run_evals(workflow, dataset_dir)`, so it runs in your test
 suite or CI with no extra tooling.
 
-## Input boundary
+## PDF and vision
 
-Verity consumes pages of text. Parsing and OCR stay outside: plug
-in your parser of choice and hand over a `DocumentInput`, or load
-plain text files directly. A PDF path without a parser plugin
-raises with the reason instead of being silently treated as text.
-Pages may carry image references and rotation metadata for the
-orientation stage.
+Install the optional reader from this checkout with `pip install -e '.[pdf]'`.
+The default PDF reader retains page text and renders bounded JPEGs in memory.
+Text and Markdown still work without extras. Custom parsers take priority.
+
+```python
+workflow.set_vision(classification=True, extraction=True)
+result = workflow.run_one(load_document("invoice.pdf"))
+```
+
+Use an image-capable chat model for each enabled stage. Page images go to
+those configured endpoints only. Image-only extractions need human review
+or an OCR text layer for quote verification. See the
+[local Ollama example](examples/pdf_vision.py) and [limits](docs/PYTHON_API.md#pdf-input).
 
 ## Documentation
 

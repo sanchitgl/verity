@@ -53,6 +53,7 @@ class EvalCaseResult(BaseModel):
     expected_class: str
     predicted_class: str
     status: str
+    exact_match: bool | None = None
     field_results: dict[str, bool] = Field(default_factory=dict)
     reasons: list[str] = Field(default_factory=list)
 
@@ -61,6 +62,11 @@ class EvalReport(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     cases: int
+    labeled_cases: int = 0
+    finalized_labeled: int = 0
+    incorrect_finalizations: int = 0
+    coverage: float | None = None
+    selective_risk: float | None = None
     classification_accuracy: float
     field_accuracy: float
     evidence_verbatim_rate: float
@@ -74,8 +80,13 @@ class EvalReport(BaseModel):
     def summary(self) -> str:
         catch = ("n/a" if self.validation_catch_rate is None
                  else f"{self.validation_catch_rate:.3f}")
+        risk = ("n/a" if self.selective_risk is None
+                else f"{self.selective_risk:.3f}")
         return "\n".join([
             f"cases: {self.cases}",
+            f"finalized labeled cases: {self.finalized_labeled}/{self.labeled_cases}",
+            f"incorrect finalizations: {self.incorrect_finalizations}",
+            f"selective risk (exact): {risk}",
             f"classification accuracy: {self.classification_accuracy:.3f}",
             f"field accuracy: {self.field_accuracy:.3f}",
             f"evidence verbatim rate: {self.evidence_verbatim_rate:.3f}",
@@ -114,10 +125,17 @@ def run_evals(workflow: Workflow, dataset_dir: str | Path) -> EvalReport:
             class_hits += 1
         if outcome.status != "finalize":
             escalations += 1
+        # Measure automation errors independently of the legacy fuzzy matcher.
+        # Identifiers with leading zeros and booleans must retain their types.
+        exact = doc.document_class == expected_class if expected_class else None
         field_results: dict[str, bool] = {}
         for name, expected in case.get("expected_fields", {}).items():
             field_total += 1
             actual = doc.fields[name].value if name in doc.fields else None
+            matches = (name in doc.fields and
+                       json.dumps(actual, sort_keys=True) ==
+                       json.dumps(expected, sort_keys=True))
+            exact = matches if exact is None else exact and matches
             hit = normalize(actual) == normalize(expected)
             field_results[name] = hit
             field_hits += int(hit)
@@ -135,11 +153,19 @@ def run_evals(workflow: Workflow, dataset_dir: str | Path) -> EvalReport:
             expected_class=expected_class,
             predicted_class=doc.document_class,
             status=outcome.status,
-            field_results=field_results,
+            exact_match=exact, field_results=field_results,
             reasons=outcome.reasons))
     total = len(cases)
+    labeled = [row for row in results if row.exact_match is not None]
+    finalized = [row for row in labeled if row.status == "finalize"]
+    errors = sum(row.exact_match is False for row in finalized)
     return EvalReport(
         cases=total,
+        labeled_cases=len(labeled),
+        finalized_labeled=len(finalized),
+        incorrect_finalizations=errors,
+        coverage=len(finalized) / len(labeled) if labeled else None,
+        selective_risk=errors / len(finalized) if finalized else None,
         classification_accuracy=class_hits / total,
         field_accuracy=field_hits / field_total if field_total else 1.0,
         evidence_verbatim_rate=verbatim_hits / verbatim_total if verbatim_total else 1.0,

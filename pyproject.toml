@@ -13,5 +13,8 @@ authors = [{ name = "Sanchit Goel" }]
 dependencies = ["pydantic>=2.7"]
 
 
+[project.optional-dependencies]
+pdf = ["pypdfium2>=5.0,<6", "Pillow>=10"]
+
 [tool.setuptools.packages.find]
 where = ["src"]

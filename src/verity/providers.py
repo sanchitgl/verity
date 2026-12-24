@@ -17,6 +17,7 @@ disabled stage makes zero calls.
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import time
@@ -38,6 +39,18 @@ class Message(BaseModel):
 
     role: str
     content: str
+    page_images: tuple[tuple[int, bytes], ...] = Field(default=(), exclude=True, repr=False)
+
+    def chat_payload(self) -> dict[str, Any]:
+        if not self.page_images:
+            return self.model_dump()
+        parts: list[dict[str, Any]] = [{"type": "text", "text": self.content}]
+        for number, jpeg in self.page_images:
+            encoded = base64.b64encode(jpeg).decode("ascii")
+            parts.append({"type": "text", "text": f"[page {number}]"})
+            parts.append({"type": "image_url", "image_url": {
+                "url": "data:image/jpeg;base64," + encoded}})
+        return {"role": self.role, "content": parts}
 
 
 class ProviderResponse(BaseModel):
@@ -175,6 +188,8 @@ def strict_json_schema(schema: Mapping[str, Any]) -> dict[str, Any]:
 class OpenAICompatibleProvider:
     """Chat completions over HTTP, standard library only."""
 
+    supports_vision = True
+
     def __init__(self, spec: _ModelSpec, transport: Transport | None = None):
         self._spec = spec
         self.transport = transport or _urllib_transport
@@ -185,7 +200,7 @@ class OpenAICompatibleProvider:
         spec = self._spec
         body: dict[str, Any] = {
             "model": spec.model,
-            "messages": [message.model_dump() for message in messages],
+            "messages": [message.chat_payload() for message in messages],
         }
         if spec.temperature is not None:
             body["temperature"] = spec.temperature
@@ -496,6 +511,8 @@ class FakeProvider:
     Every call is recorded on ``calls`` with its stage, so tests can
     assert that a disabled stage was never called.
     """
+
+    supports_vision = True
 
     def __init__(self, spec: _ModelSpec | None = None,
                  queue: list[Any] | None = None):

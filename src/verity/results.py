@@ -54,7 +54,15 @@ class ValidationVerdict(_Model):
     reason: str = ""
 
 
+class IndependentReading(_Model):
+    value: Any
+    evidence: EvidenceSpan
+    confidence: float = Field(ge=0, le=1)
+    problems: list[str] = Field(default_factory=list)
+
+
 class FieldResult(_Model):
+    readings: dict[str, IndependentReading] = Field(default_factory=dict)
     name: str
     value: Any = None
     evidence: EvidenceSpan = Field(default_factory=EvidenceSpan)
